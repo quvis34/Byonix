@@ -1,0 +1,5 @@
+EXPORTS
+CreateCoreWebView2EnvironmentWithOptions
+CreateCoreWebView2Environment
+CompareBrowserVersions
+GetAvailableCoreWebView2BrowserVersionString

@@ -1,0 +1,328 @@
+--- a/dlls/winex11.drv/bitblt.c
++++ b/dlls/winex11.drv/bitblt.c
+@@ -1692,8 +1692,8 @@
+ #define BYONIX_ROWS 32
+ #define BYONIX_MAX_BANDS ((2160 + BYONIX_ROWS - 1) / BYONIX_ROWS)
+ 
+-static int byonix_changes( const unsigned char *in, int pitch, const unsigned char *prev,
+-                         int w, int h, struct byonix_band *bands, int *area )
++static int byonix_scan_rows( const unsigned char *in, int pitch, const unsigned char *prev,
++                         int w, int h, struct byonix_band *bands, int *area, int limit )
+ {
+     const int stride = w * 4;
+     int n = 0, top, y;
+@@ -1716,7 +1716,7 @@
+         }
+         if (right <= left) continue;
+         *area += (bottom - top) * ((right - left) / 4);
+-        if (*area > w * h / 3) return -1;
++        if (*area > limit) return -1;
+         if (n && bands[n-1].x == left/4 && bands[n-1].w == (right-left)/4 &&
+             bands[n-1].y + bands[n-1].h == top) bands[n-1].h += bottom - top;
+         else bands[n++] = (struct byonix_band){ left/4, top, (right-left)/4, bottom-top };
+@@ -1726,10 +1726,24 @@
+ 
+ /* The full-frame fallback writes to a page-aligned shared image. Non-temporal
+  * stores avoid evicting the game's working set on long sequential writes. */
+-static void byonix_full_copy( unsigned char *dst, const unsigned char *src, int pitch, int stride, int h )
++static void byonix_copy_rows( unsigned char *dst, const unsigned char *src, int pitch, int stride, int h )
+ {
+     int y;
+ #ifdef __SSE2__
++    if (!((size_t)dst & 15) && pitch == stride && stride * h >= 1024 * 1024)
++    {
++        int bytes = stride * h, x;
++        for (x = 0; x + 64 <= bytes; x += 64)
++        {
++            _mm_stream_si128( (__m128i *)(dst+x), _mm_loadu_si128( (const __m128i *)(src+x) ) );
++            _mm_stream_si128( (__m128i *)(dst+x+16), _mm_loadu_si128( (const __m128i *)(src+x+16) ) );
++            _mm_stream_si128( (__m128i *)(dst+x+32), _mm_loadu_si128( (const __m128i *)(src+x+32) ) );
++            _mm_stream_si128( (__m128i *)(dst+x+48), _mm_loadu_si128( (const __m128i *)(src+x+48) ) );
++        }
++        if (bytes > x) memcpy( dst+x, src+x, bytes-x );
++        _mm_sfence();
++        return;
++    }
+     if (!((size_t)dst & 15) && !(stride & 15) && stride * h >= 1024 * 1024)
+     {
+         for (y = 0; y < h; ++y)
+@@ -1748,9 +1762,142 @@
+     else for (y = 0; y < h; ++y) memcpy( dst + y * stride, src + y * pitch, stride );
+ }
+ 
++/* Only byonix_upload's owner may submit a job. The helper has no Wine thread
++ * environment: it only reads/copies bounded pixel spans, never Xlib or NT
++ * objects. Each borrowed pointer is returned before the upload can continue. */
++#include <pthread.h>
++#include <unistd.h>
++struct byonix_task
++{
++    const unsigned char *src;
++    unsigned char *dst;
++    int pitch, stride, rows, limit;
++    struct byonix_band *bands;
++    int count, area;
++};
++
++static struct
++{
++    pthread_mutex_t lock;
++    pthread_cond_t ready, done;
++    pthread_t thread;
++    struct byonix_task *task;
++    int started, stop;
++} byonix_cpu = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER };
++
++static void *byonix_worker( void *unused )
++{
++    pthread_mutex_lock( &byonix_cpu.lock );
++    for (;;)
++    {
++        struct byonix_task *t;
++        while (!byonix_cpu.task && !byonix_cpu.stop) pthread_cond_wait( &byonix_cpu.ready, &byonix_cpu.lock );
++        if (byonix_cpu.stop) break;
++        t = byonix_cpu.task;
++        pthread_mutex_unlock( &byonix_cpu.lock );
++        if (t->bands)
++            t->count = byonix_scan_rows( t->src, t->pitch, t->dst, t->stride/4, t->rows, t->bands, &t->area, t->limit );
++        else
++            byonix_copy_rows( t->dst, t->src, t->pitch, t->stride, t->rows );
++        pthread_mutex_lock( &byonix_cpu.lock );
++        byonix_cpu.task = NULL;
++        pthread_cond_signal( &byonix_cpu.done );
++    }
++    pthread_mutex_unlock( &byonix_cpu.lock );
++    return NULL;
++}
++
++static void __attribute__((destructor)) byonix_worker_exit( void )
++{
++    if (byonix_cpu.started != 1) return;
++    pthread_mutex_lock( &byonix_cpu.lock );
++    byonix_cpu.stop = 1;
++    pthread_cond_signal( &byonix_cpu.ready );
++    pthread_mutex_unlock( &byonix_cpu.lock );
++    pthread_join( byonix_cpu.thread, NULL );
++}
++
++static int byonix_dispatch( struct byonix_task *task )
++{
++    if (!byonix_cpu.started)
++    {
++        pthread_attr_t attr;
++        byonix_cpu.started = -1;
++        if (sysconf( _SC_NPROCESSORS_ONLN ) < 2 || pthread_attr_init( &attr )) return 0;
++        if (!pthread_attr_setstacksize( &attr, 512 * 1024 ) &&
++            !pthread_create( &byonix_cpu.thread, &attr, byonix_worker, NULL )) byonix_cpu.started = 1;
++        pthread_attr_destroy( &attr );
++    }
++    if (byonix_cpu.started != 1) return 0;
++    pthread_mutex_lock( &byonix_cpu.lock );
++    byonix_cpu.task = task;
++    pthread_cond_signal( &byonix_cpu.ready );
++    pthread_mutex_unlock( &byonix_cpu.lock );
++    return 1;
++}
++
++static void byonix_wait( void )
++{
++    pthread_mutex_lock( &byonix_cpu.lock );
++    while (byonix_cpu.task) pthread_cond_wait( &byonix_cpu.done, &byonix_cpu.lock );
++    pthread_mutex_unlock( &byonix_cpu.lock );
++}
++
++static int byonix_changes( const unsigned char *in, int pitch, unsigned char *prev,
++                         int w, int h, struct byonix_band *bands, int *area )
++{
++    int split = h / (2 * BYONIX_ROWS) * BYONIX_ROWS, limit = w * h / 3;
++    int n, i;
++    struct byonix_task other = { in + split * pitch, prev + split * w * 4, pitch, w * 4, h - split,
++                               limit, bands + split / BYONIX_ROWS };
++    if (w * h < 524288 || !split || !byonix_dispatch( &other ))
++        return byonix_scan_rows( in, pitch, prev, w, h, bands, area, limit );
++    n = byonix_scan_rows( in, pitch, prev, w, split, bands, area, limit );
++    byonix_wait();
++    *area += other.area;
++    if (n < 0 || other.count < 0 || *area > limit) return -1;
++    for (i = 0; i < other.count; ++i)
++    {
++        struct byonix_band b = other.bands[i];
++        b.y += split;
++        bands[n++] = b;
++    }
++    return n;
++}
++
++static void byonix_full_copy( unsigned char *dst, const unsigned char *src, int pitch, int stride, int h )
++{
++    int split = h / 2 / BYONIX_ROWS * BYONIX_ROWS;
++    struct byonix_task other = { src + split * pitch, dst + split * stride, pitch, stride, h - split };
++    if (stride * h >= 3 * 1024 * 1024 && split && byonix_dispatch( &other ))
++    {
++        byonix_copy_rows( dst, src, pitch, stride, split );
++        byonix_wait();
++    }
++    else byonix_copy_rows( dst, src, pitch, stride, h );
++}
++
++#ifdef HAVE_LIBXXSHM
++/* Poll only completion events for this map. The server serial remains the
++ * authority for safe reuse, including on an error or a missed event. */
++static int byonix_shm_event;
++static Bool byonix_completion( Display *display, XEvent *event, XPointer arg )
++{
++    const XShmCompletionEvent *done = (const XShmCompletionEvent *)event;
++    return event->type == byonix_shm_event && !done->send_event &&
++           done->shmseg == ((const XShmSegmentInfo *)arg)->shmseg;
++}
++
++static void byonix_drain( XShmSegmentInfo *shm )
++{
++    XEvent event;
++    while (XCheckIfEvent( gdi_display, &event, byonix_completion, (XPointer)shm )) {}
++}
++#endif
++
+ /* Dream Seeker also presents an offscreen D3D frame as a 32-bit DIB.
+  * Avoid allocating an XRender picture and temporary pixmap per frame.
+- * Two IPC_RMID buffers per game process, with a fence before reuse. */
++ * One cache, with a second staging image only for overlapping full uploads. */
+ BOOL byonix_upload( X11DRV_PDEVICE *dev, HRGN clip, const BITMAPINFOHEADER *info, const void *bits,
+                   const struct bitblt_coords *src, const struct bitblt_coords *dst )
+ {
+@@ -1766,8 +1913,9 @@
+         BOOL bypass;
+     } slots[2];
+     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+-    static unsigned int next, frames;
+-    static unsigned long long start;
++    static unsigned int frames, waits, full;
++    static unsigned long long start, total_ns;
++    unsigned long long begin_ns;
+     struct slot *s;
+     struct timespec ts;
+     unsigned long long ms;
+@@ -1793,11 +1941,21 @@
+         !process_name || strcmp( process_name, "dreamseeker.exe" ) ||
+         pthread_mutex_trylock( &lock )) return FALSE;
+ 
+-    s = &slots[next & 1];
+-    if (s->serial && (long)(XLastKnownRequestProcessed( gdi_display ) - s->serial) < 0)
+-        XSync( gdi_display, False );
+-    if (s->img && (s->img->width != w || s->img->height != h))
++    clock_gettime( CLOCK_MONOTONIC, &ts );
++    begin_ns = (unsigned long long)ts.tv_sec * 1000000000 + ts.tv_nsec;
++    if (!byonix_shm_event) byonix_shm_event = XShmGetEventBase( gdi_display ) + ShmCompletion;
++    for (i = 0; i < 2; ++i)
+     {
++        s = &slots[i];
++        if (s->serial)
++        {
++            byonix_drain( &s->shm );
++            if ((long)(XLastKnownRequestProcessed( gdi_display ) - s->serial) >= 0) s->serial = 0;
++        }
++        if (!s->img || (s->img->width == w && s->img->height == h)) continue;
++        if (s->serial && (long)(XLastKnownRequestProcessed( gdi_display ) - s->serial) < 0)
++            XSync( gdi_display, False );
++        if (s->serial) byonix_drain( &s->shm );
+         destroy_shm_image( s->img, &s->shm );
+         s->img->data = NULL;
+         XDestroyImage( s->img );
+@@ -1805,6 +1963,11 @@
+         if (s->pixmap) XFreePixmap( gdi_display, s->pixmap );
+         memset( s, 0, sizeof(*s) );
+     }
++    s = &slots[0];
++    /* Do not keep a second copy of the previous scene. Only a dense frame
++     * still being read by X can require a second, uncached upload buffer. */
++    if (!s->valid && s->serial && (long)(XLastKnownRequestProcessed( gdi_display ) - s->serial) < 0)
++        s = &slots[1];
+     if (!s->img) s->img = create_shm_image( &default_visual, w, h, &s->shm );
+     if (!s->img || s->img->bits_per_pixel != 32 || s->img->byte_order != LSBFirst ||
+         s->img->bytes_per_line != w * 4) goto fallback;
+@@ -1813,9 +1976,8 @@
+     row = info->biHeight < 0 ? src->visrect.top : info->biHeight - 1 - src->visrect.top;
+     in += row * pitch + src->visrect.left * 4;
+     if (info->biHeight > 0) pitch = -pitch;
+-    /* A pixmap per slot makes the cache independent of window contents,
+-     * including exposes, sibling windows, menus and changes to the clip. */
+-    if (!s->pixmap && !s->disabled && w * h <= 2400000)
++    /* The backing pixmap remains independent of exposes and changes to the clip. */
++    if (s == slots && !s->pixmap && !s->disabled && w * h <= 2400000)
+     {
+         X11DRV_expect_error( gdi_display, xshm_error_handler, NULL );
+         s->pixmap = XCreatePixmap( gdi_display, root_window, w, h, 24 );
+@@ -1864,8 +2026,17 @@
+         }
+         if (count < 0) s->bypass = TRUE;
+     }
++    /* A read-only comparison can overlap the server read. Fence before
++     * modifying any shared byte, retaining the serial for unchanged frames. */
++    if (count && s->serial && (long)(XLastKnownRequestProcessed( gdi_display ) - s->serial) < 0)
++    {
++        XSync( gdi_display, False );
++        byonix_drain( &s->shm );
++        waits++;
++    }
+     if (count < 0)
+     {
++        full++;
+         s->valid = FALSE;
+         byonix_full_copy( (unsigned char *)s->img->data, in, pitch, w * 4, h );
+         area = w * h;
+@@ -1876,7 +2047,9 @@
+         for (i = 0; i < count; ++i)
+         {
+             const struct byonix_band *b = &bands[i];
+-            if (pitch == w * 4 && b->w == w)
++            if (b->w == w && b->h == h)
++                byonix_full_copy( (unsigned char *)s->img->data, in, pitch, w * 4, h );
++            else if (pitch == w * 4 && b->w == w)
+                 memcpy( s->img->data + b->y * pitch, in + b->y * pitch, b->h * pitch );
+             else for (y = b->y; y < b->y + b->h; y++)
+                 memcpy( s->img->data + (y*w + b->x)*4, in + y*pitch + b->x*4, b->w * 4 );
+@@ -1884,12 +2057,13 @@
+              * then has no outstanding read from this shared segment. */
+             if (area <= 16384)
+                 XPutImage( gdi_display, s->pixmap, s->gc, s->img, b->x, b->y, b->x, b->y, b->w, b->h );
+-            else if (!XShmPutImage( gdi_display, s->pixmap, s->gc, s->img, b->x, b->y, b->x, b->y, b->w, b->h, False ))
++            else if (!XShmPutImage( gdi_display, s->pixmap, s->gc, s->img, b->x, b->y, b->x, b->y, b->w, b->h, i + 1 == count ))
+             {
+                 s->serial = XNextRequest( gdi_display ) - 1;
+                 goto fallback;
+             }
+         }
++        if (count) s->serial = area > 16384 ? XNextRequest( gdi_display ) - 1 : 0;
+         s->valid = TRUE;
+     }
+     x = dev->dc_rect.left + dst->visrect.left;
+@@ -1898,23 +2072,26 @@
+     XSetFunction( gdi_display, dev->gc, GXcopy );
+     if (count >= 0)
+         XCopyArea( gdi_display, s->pixmap, dev->drawable, dev->gc, 0, 0, w, h, x, y );
+-    else if (!XShmPutImage( gdi_display, dev->drawable, dev->gc, s->img, 0, 0, x, y, w, h, False ))
++    else if (!XShmPutImage( gdi_display, dev->drawable, dev->gc, s->img, 0, 0, x, y, w, h, True ))
+     {
+         if (restore) restore_clipping_region( dev );
+         goto fallback;
+     }
+-    s->serial = count < 0 || area > 16384 ? XNextRequest( gdi_display ) - 1 : 0;
++    if (count < 0) s->serial = XNextRequest( gdi_display ) - 1;
+     uploaded += area;
+     pixels += w * h;
+     if (restore) restore_clipping_region( dev );
+     XFlush( gdi_display );
+-    next++;
+     clock_gettime( CLOCK_MONOTONIC, &ts );
++    total_ns += (unsigned long long)ts.tv_sec * 1000000000 + ts.tv_nsec - begin_ns;
+     ms = (unsigned long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+     if (!start) start = ms;
+     frames++;
+     if (ms - start >= 10000)
+     {
++        fprintf( stderr, "Byonix transfer us=%llu full=%u waits=%u worker=%d buffers=%u\n",
++                 total_ns / frames / 1000, full, waits, byonix_cpu.started == 1, slots[1].img ? 2 : 1 );
++        total_ns = full = waits = 0;
+         fprintf( stderr, "Byonix cache uploaded=%llu pixels=%llu\n", uploaded, pixels );
+         uploaded = pixels = 0;
+         fprintf( stderr, "Byonix shm %dx%d in %llums: copy=%u gdi=0 hidden=0\n", w, h, ms - start, frames );

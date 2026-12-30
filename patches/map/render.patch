@@ -1,0 +1,327 @@
+--- a/dlls/win32u/clipping.c
++++ b/dlls/win32u/clipping.c
+@@ -427,6 +427,7 @@
+ INT WINAPI NtGdiGetRandomRgn( HDC hDC, HRGN hRgn, INT iCode )
+ {
+     INT ret = 1;
++    POINT origin;
+     DC *dc = get_dc_ptr( hDC );
+ 
+     if (!dc) return -1;
+@@ -472,6 +473,8 @@
+     if (ret > 0 && (iCode & NTGDI_RGN_MIRROR_RTL) && (dc->attr->layout & LAYOUT_RTL))
+         mirror_region( hRgn, hRgn, dc->attr->vis_rect.right - dc->attr->vis_rect.left );
+ 
++    origin.x = dc->attr->vis_rect.left;
++    origin.y = dc->attr->vis_rect.top;
+     release_dc_ptr( dc );
+ 
+     if (ret > 0 && (iCode & NTGDI_RGN_MONITOR_DPI))
+@@ -480,8 +483,11 @@
+         struct ratio scale = get_win_monitor_scale( hwnd );
+         HRGN region;
+ 
+-        NtGdiOffsetRgn( hRgn, -dc->attr->vis_rect.left, -dc->attr->vis_rect.top );
+-        region = map_dpi_region( hRgn, get_dpi_for_window( hwnd ) * scale.den, scale.num );
++        UINT dpi = get_dpi_for_window( hwnd ) * scale.den;
++        NtGdiOffsetRgn( hRgn, -origin.x, -origin.y );
++        /* The caller already owns a copy. Do not allocate an identical region. */
++        if (dpi == scale.num) return ret;
++        region = map_dpi_region( hRgn, dpi, scale.num );
+         NtGdiCombineRgn( hRgn, region, 0, RGN_COPY );
+         NtGdiDeleteObjectApp( region );
+     }
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -142,6 +142,7 @@
+     struct vulkan_surface obj;
+     struct client_surface *client;
+     HWND hwnd;
++    BOOL byonix_child;
+ };
+ 
+ static struct surface *surface_from_handle( VkSurfaceKHR handle )
+@@ -1564,6 +1565,11 @@
+     if (!(surface->client = get_unused_client_surface( surface->hwnd, 0, FALSE ))) res = VK_ERROR_OUT_OF_HOST_MEMORY;
+     else
+     {
++        static const WCHAR game[] = {'d','r','e','a','m','s','e','e','k','e','r','.','e','x','e',0};
++        const WCHAR *name = RtlGetCurrentPeb()->ProcessParameters->ImagePathName.Buffer, *p;
++        if ((p = wcsrchr( name, '\\' ))) name = p + 1;
++        if ((p = wcsrchr( name, '/' ))) name = p + 1;
++        surface->byonix_child = !dummy && !wcsicmp( name, game ) && surface->client->toplevel != surface->hwnd;
+         res = driver_funcs->p_vulkan_surface_create( surface->client, instance, &host_surface );
+         use_window_client_surface( surface->client, !res );
+     }
+@@ -2054,7 +2060,10 @@
+     {
+         struct swapchain *swapchain = swapchain_from_handle( client_swapchains[i] );
+         struct surface *surface = swapchain->surface;
+-        client_surface_update( surface->client );
++        /* Child geometry is updated by window positioning and rechecked under
++         * surfaces_lock by client_surface_present immediately after queueing.
++         * Omit the duplicate pass on the private Dream Seeker child swapchain. */
++        if (!surface->byonix_child) client_surface_update( surface->client );
+     }
+ 
+     res = device->p_vkQueuePresentKHR( queue->host.queue, present_info );
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -266,6 +266,8 @@
+ 
+ extern void X11DRV_Xcursor_Init(void);
+ 
++extern BOOL byonix_upload( X11DRV_PDEVICE *dev, HRGN clip, const BITMAPINFOHEADER *info, const void *bits,
++                         const struct bitblt_coords *src, const struct bitblt_coords *dst );
+ extern DWORD copy_image_bits( BITMAPINFO *info, BOOL is_r8g8b8, XImage *image,
+                               const struct gdi_image_bits *src_bits, struct gdi_image_bits *dst_bits,
+                               struct bitblt_coords *coords, const int *mapping, unsigned int zeropad_mask );
+@@ -374,6 +376,11 @@
+ 
+     HDC hdc_src;
+     HDC hdc_dst;
++    BOOL byonix_map;
++    GC byonix_gc;
++    Window byonix_target;
++    unsigned long long byonix_start;
++    unsigned int byonix_fast, byonix_other, byonix_hidden;
+ };
+ 
+ extern struct x11drv_client_surface *impl_from_client_surface( struct client_surface *client );
+--- a/dlls/winex11.drv/init.c
++++ b/dlls/winex11.drv/init.c
+@@ -25,6 +25,8 @@
+ #include "config.h"
+ 
+ #include <stdarg.h>
++#include <stdio.h>
++#include <time.h>
+ #include <string.h>
+ #include <assert.h>
+ 
+@@ -265,6 +267,7 @@
+ 
+     TRACE( "%s\n", debugstr_client_surface( client ) );
+ 
++    if (surface->byonix_gc) XFreeGC( gdi_display, surface->byonix_gc );
+     if (surface->colormap != default_colormap) XFreeColormap( gdi_display, surface->colormap );
+     if (surface->window) destroy_client_window( hwnd, surface->window );
+     if (surface->hdc_dst) NtGdiDeleteObjectApp( surface->hdc_dst );
+@@ -378,6 +381,62 @@
+     client_surface_update_offscreen( hwnd, surface );
+ }
+ 
++/* One GC per surface. Never bypass clipping for a partial, complex or scaled
++ * region. Use the same XCopyArea and display connection as the GDI backend. */
++static BOOL byonix_copy_map( struct x11drv_client_surface *surface, Window dst, HRGN region,
++                           const RECT *src, const RECT *rect )
++{
++    const int width = rect->right - rect->left, height = rect->bottom - rect->top;
++    RECT clip;
++    int type;
++
++    if (!region || !dst || !EqualRect( src, rect )) return FALSE;
++    type = NtGdiGetRgnBox( region, &clip );
++    if (type == NULLREGION)
++    {
++        surface->byonix_hidden++;
++        return TRUE;
++    }
++    if (type != SIMPLEREGION || clip.left || clip.top || clip.right != width || clip.bottom != height ||
++        width <= 0 || height <= 0 || width > 32767 || height > 32767) return FALSE;
++    if (!surface->byonix_gc || surface->byonix_target != dst)
++    {
++        struct x11drv_win_data *data = get_win_data( surface->client.toplevel );
++        XGCValues values;
++        BOOL valid;
++        if (!data) return FALSE;
++        valid = data->whole_window == dst && data->vis.visualid == default_visual.visualid &&
++                !data->layered && !data->shaped && !data->use_alpha;
++        release_win_data( data );
++        if (!valid) return FALSE;
++        if (surface->byonix_gc) XFreeGC( gdi_display, surface->byonix_gc );
++        values.graphics_exposures = False;
++        values.subwindow_mode = IncludeInferiors;
++        surface->byonix_gc = XCreateGC( gdi_display, dst, GCGraphicsExposures | GCSubwindowMode, &values );
++        if (!surface->byonix_gc) return FALSE;
++        surface->byonix_target = dst;
++    }
++    XCopyArea( gdi_display, surface->window, dst, surface->byonix_gc, 0, 0, width, height, rect->left, rect->top );
++    surface->byonix_fast++;
++    return TRUE;
++}
++
++static void byonix_sample( struct x11drv_client_surface *surface, const RECT *rect )
++{
++    struct timespec ts;
++    unsigned long long ms, elapsed;
++    clock_gettime( CLOCK_MONOTONIC, &ts );
++    ms = (unsigned long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++    if (!surface->byonix_start) surface->byonix_start = ms;
++    elapsed = ms - surface->byonix_start;
++    if (elapsed < 10000) return;
++    fprintf( stderr, "Byonix map %dx%d in %llums: copy=%u gdi=%u hidden=%u\n",
++             (int)(rect->right - rect->left), (int)(rect->bottom - rect->top), elapsed,
++             surface->byonix_fast, surface->byonix_other, surface->byonix_hidden );
++    surface->byonix_fast = surface->byonix_other = surface->byonix_hidden = 0;
++    surface->byonix_start = ms;
++}
++
+ static void X11DRV_client_surface_present( struct client_surface *client, HDC hdc )
+ {
+     struct x11drv_client_surface *surface = impl_from_client_surface( client );
+@@ -396,6 +455,20 @@
+     rect_src = surface->client.raw ? surface->client.monitor_rect : surface->client.virtual_rect;
+     TRACE( "hwnd %p %s to toplevel %p %s region %p\n", hwnd, wine_dbgstr_rect(&rect_src),
+            toplevel, wine_dbgstr_rect(&rect_dst), region );
++
++    if (surface->byonix_map && hwnd != toplevel && rect_src.right - rect_src.left >= 320 &&
++        rect_src.bottom - rect_src.top >= 240)
++    {
++        BOOL copied = byonix_copy_map( surface, window, region, &rect_src, &rect_dst );
++        if (!copied) surface->byonix_other++;
++        byonix_sample( surface, &rect_dst );
++        if (copied)
++        {
++            NtGdiDeleteObjectApp( region );
++            XFlush( gdi_display );
++            return;
++        }
++    }
+ 
+     if (get_dc_drawable( surface->hdc_dst, &rect ) != window || !EqualRect( &rect, &rect_dst ))
+         set_dc_drawable( surface->hdc_dst, window, &rect_dst, IncludeInferiors );
+@@ -442,6 +515,8 @@
+     if (!colormap) return NULL;
+ 
+     if (!(surface = client_surface_create( &x11drv_client_surface_funcs, hwnd, format, raw ))) goto failed;
++    surface->byonix_map = !format && process_name && !strcmp( process_name, "dreamseeker.exe" ) &&
++                        visual.visualid == default_visual.visualid && visual.depth >= 24;
+     surface->colormap = colormap;
+     rect = raw ? surface->client.monitor_rect : surface->client.virtual_rect;
+     if (!(surface->window = create_client_window( hwnd, rect, &visual, colormap ))) goto failed;
+--- a/dlls/winex11.drv/bitblt.c
++++ b/dlls/winex11.drv/bitblt.c
+@@ -29,6 +29,7 @@
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <time.h>
+ 
+ #include <X11/Xlib.h>
+ #include <X11/Xresource.h>
+@@ -1682,6 +1683,96 @@
+ 
+ #endif /* HAVE_LIBXXSHM */
+ 
++/* Dream Seeker also presents an offscreen D3D frame as a 32-bit DIB.
++ * Avoid allocating an XRender picture and temporary pixmap per frame.
++ * Two IPC_RMID buffers per game process, with a fence before reuse. */
++BOOL byonix_upload( X11DRV_PDEVICE *dev, HRGN clip, const BITMAPINFOHEADER *info, const void *bits,
++                  const struct bitblt_coords *src, const struct bitblt_coords *dst )
++{
++#ifdef HAVE_LIBXXSHM
++    static struct slot
++    {
++        XImage *img;
++        x11drv_xshm_info_t shm;
++        unsigned long serial;
++    } slots[2];
++    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++    static unsigned int next, frames;
++    static unsigned long long start;
++    struct slot *s;
++    struct timespec ts;
++    unsigned long long ms;
++    int w = dst->visrect.right - dst->visrect.left, h = dst->visrect.bottom - dst->visrect.top;
++    int pitch, row, y, x;
++    BOOL restore;
++    const unsigned char *in = bits;
++
++    if (!bits || w < 480 || h < 320 || w > 3840 || h > 2160 ||
++        dst->width != src->width || dst->height != src->height || src->width < w || src->height < h ||
++        src->visrect.left < 0 || src->visrect.top < 0 ||
++        src->visrect.right - src->visrect.left != w || src->visrect.bottom - src->visrect.top != h ||
++        src->visrect.left - src->x != dst->visrect.left - dst->x ||
++        src->visrect.top - src->y != dst->visrect.top - dst->y ||
++        info->biWidth < src->visrect.right || info->biWidth > 16384 ||
++        info->biHeight < -16384 || info->biHeight > 16384 || abs(info->biHeight) < src->visrect.bottom ||
++        info->biBitCount != 32 || info->biPlanes != 1 || dev->depth != 24 ||
++        default_visual.depth != 24 || default_visual.red_mask != 0xff0000 ||
++        default_visual.green_mask != 0xff00 || default_visual.blue_mask != 0xff ||
++        !process_name || strcmp( process_name, "dreamseeker.exe" ) ||
++        pthread_mutex_trylock( &lock )) return FALSE;
++
++    s = &slots[next & 1];
++    if (s->serial && (long)(XLastKnownRequestProcessed( gdi_display ) - s->serial) < 0)
++        XSync( gdi_display, False );
++    if (s->img && (s->img->width != w || s->img->height != h))
++    {
++        destroy_shm_image( s->img, &s->shm );
++        s->img->data = NULL;
++        XDestroyImage( s->img );
++        s->img = NULL;
++    }
++    if (!s->img) s->img = create_shm_image( &default_visual, w, h, &s->shm );
++    if (!s->img || s->img->bits_per_pixel != 32 || s->img->byte_order != LSBFirst ||
++        s->img->bytes_per_line != w * 4) goto fallback;
++
++    pitch = info->biWidth * 4;
++    row = info->biHeight < 0 ? src->visrect.top : info->biHeight - 1 - src->visrect.top;
++    in += row * pitch + src->visrect.left * 4;
++    if (info->biHeight > 0) pitch = -pitch;
++    if (pitch == w * 4) memcpy( s->img->data, in, h * pitch );
++    else for (y = 0; y < h; ++y) memcpy( s->img->data + y * w * 4, in + y * pitch, w * 4 );
++
++    x = dev->dc_rect.left + dst->visrect.left;
++    y = dev->dc_rect.top + dst->visrect.top;
++    restore = add_extra_clipping_region( dev, clip );
++    XSetFunction( gdi_display, dev->gc, GXcopy );
++    if (!XShmPutImage( gdi_display, dev->drawable, dev->gc, s->img, 0, 0, x, y, w, h, False ))
++    {
++        if (restore) restore_clipping_region( dev );
++        goto fallback;
++    }
++    s->serial = XNextRequest( gdi_display ) - 1;
++    if (restore) restore_clipping_region( dev );
++    XFlush( gdi_display );
++    next++;
++    clock_gettime( CLOCK_MONOTONIC, &ts );
++    ms = (unsigned long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++    if (!start) start = ms;
++    frames++;
++    if (ms - start >= 10000)
++    {
++        fprintf( stderr, "Byonix shm %dx%d in %llums: copy=%u gdi=0 hidden=0\n", w, h, ms - start, frames );
++        frames = 0;
++        start = ms;
++    }
++    pthread_mutex_unlock( &lock );
++    return TRUE;
++fallback:
++    pthread_mutex_unlock( &lock );
++#endif
++    return FALSE;
++}
++
+ static UINT get_dib_d3dddifmt( const BITMAPINFO *info )
+ {
+     if (info->bmiHeader.biCompression == BI_RGB)
+--- a/dlls/winex11.drv/xrender.c
++++ b/dlls/winex11.drv/xrender.c
+@@ -1814,6 +1814,15 @@
+         goto x11drv_fallback;
+ 
+     if (!bits) return ERROR_SUCCESS;  /* just querying the format */
++
++    if (rop == SRCCOPY && (src_format == WXR_FORMAT_A8R8G8B8 || src_format == WXR_FORMAT_X8R8G8B8) &&
++        physdev->pict_format->depth == 24 && physdev->pict_format->direct.red == 16 &&
++        physdev->pict_format->direct.green == 8 && !physdev->pict_format->direct.blue &&
++        byonix_upload( physdev->x11dev, clip, &info->bmiHeader, bits->ptr, src, dst ))
++    {
++        add_device_bounds( physdev->x11dev, &dst->visrect );
++        return ERROR_SUCCESS;
++    }
+ 
+     if (!has_alpha( src_format ) && has_alpha( dst_format )) mask_pict = get_no_alpha_mask();
+ 

@@ -1,0 +1,9 @@
+/src/native/ByonixChromium
+/runtime/__pycache__/
+/runtime/payload/*
+!/runtime/payload/SHA256SUMS
+/downloads/
+__pycache__/
+*.pyc
+/build/
+/dist/

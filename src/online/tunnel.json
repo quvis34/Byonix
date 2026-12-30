@@ -1,0 +1,7 @@
+{
+  "log":{"level":"error","disabled":true},
+  "dns":{"servers":[{"type":"https","tag":"secure","server":"1.1.1.1","tls":{"enabled":true,"server_name":"cloudflare-dns.com"},"detour":"upstream"}],"strategy":"ipv4_only","final":"secure"},
+  "inbounds":[{"type":"tun","tag":"game","interface_name":"ss13tun","address":["172.30.53.1/30"],"mtu":1400,"stack":"gvisor","auto_route":false}],
+  "outbounds":[{"type":"socks","tag":"upstream","server":"127.0.0.1","server_port":2080,"version":"5","network":"tcp"}],
+  "route":{"rules":[{"port":53,"action":"hijack-dns"},{"network":"udp","action":"reject"}],"final":"upstream"}
+}

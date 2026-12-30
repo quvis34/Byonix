@@ -1,0 +1,822 @@
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -29,6 +29,8 @@
+ #ifdef MSC_VER
+ #pragma fenv_access (on)
+ #endif
++
++#include "byonix.h"
+ 
+ namespace dxvk {
+ 
+@@ -963,6 +965,7 @@
+           IDirect3DSurface9* pDestinationSurface,
+     const POINT*             pDestPoint) {
+     D3D9DeviceLock lock = LockDevice();
++    if (byonix::config().native) m_emptyPlanes.fill(0);
+ 
+     D3D9Surface* src = static_cast<D3D9Surface*>(pSourceSurface);
+     D3D9Surface* dst = static_cast<D3D9Surface*>(pDestinationSurface);
+@@ -1041,6 +1044,7 @@
+           IDirect3DBaseTexture9* pSourceTexture,
+           IDirect3DBaseTexture9* pDestinationTexture) {
+     D3D9DeviceLock lock = LockDevice();
++    if (byonix::config().native) m_emptyPlanes.fill(0);
+ 
+     if (!pDestinationTexture || !pSourceTexture)
+       return D3DERR_INVALIDCALL;
+@@ -1134,7 +1138,9 @@
+   HRESULT STDMETHODCALLTYPE D3D9DeviceEx::GetRenderTargetData(
+           IDirect3DSurface9* pRenderTarget,
+           IDirect3DSurface9* pDestSurface) {
+-    D3D9DeviceLock lock = LockDevice();
++    byonix::Span byonixScope(byonix::RT);
++    D3D9DeviceLock lock = LockDevice();
++    if (byonix::config().native) m_emptyPlanes.fill(0);
+ 
+     if (unlikely(IsDeviceLost())) {
+       return D3DERR_DEVICELOST;
+@@ -1192,6 +1198,12 @@
+ 
+     dstTexInfo->SetNeedsReadback(dst->GetSubresource(), true);
+     TrackTextureMappingBufferSequenceNumber(dstTexInfo, dst->GetSubresource());
++    byonix::copied(srcTexExtent.width, srcTexExtent.height);
++    if (byonix::config().early && srcTexExtent.width >= 480 && srcTexExtent.height >= 320) {
++      // Start the submitted readback before the application needs the mapping.
++      ExecuteFlush(false);
++      byonix::local().early++;
++    }
+ 
+     return D3D_OK;
+   }
+@@ -1202,6 +1214,7 @@
+       return D3DERR_INVALIDCALL;
+ 
+     D3D9DeviceLock lock = LockDevice();
++    if (byonix::config().native) m_emptyPlanes.fill(0);
+ 
+     // In windowed mode, GetFrontBufferData takes a screenshot of the entire screen.
+     // We use the last used swapchain as a workaround.
+@@ -1217,6 +1230,7 @@
+     const RECT*                pDestRect,
+           D3DTEXTUREFILTERTYPE Filter) {
+     D3D9DeviceLock lock = LockDevice();
++    if (byonix::config().native) m_emptyPlanes.fill(0);
+ 
+     D3D9Surface* dst = static_cast<D3D9Surface*>(pDestSurface);
+     D3D9Surface* src = static_cast<D3D9Surface*>(pSourceSurface);
+@@ -1484,6 +1498,7 @@
+     const RECT*              pRect,
+           D3DCOLOR           Color) {
+     D3D9DeviceLock lock = LockDevice();
++    if (byonix::config().native) m_emptyPlanes.fill(0);
+ 
+     D3D9Surface* dst = static_cast<D3D9Surface*>(pSurface);
+ 
+@@ -1862,6 +1877,7 @@
+ 
+ 
+   HRESULT STDMETHODCALLTYPE D3D9DeviceEx::EndScene() {
++    byonix::Span byonixScope(byonix::Scene);
+     D3D9DeviceLock lock = LockDevice();
+ 
+     if (unlikely(!m_inScene))
+@@ -1891,6 +1907,77 @@
+     return D3D_OK;
+   }
+ 
++
++  // Only fully transparent, private, single-level color attachments qualify.
++  // Never infer emptiness from the previous frame or from a region of an image.
++  static inline uint64_t planeKey(D3D9CommonTexture* tex) {
++    if (!tex || !tex->GetImage())
++      return 0;
++    const auto* d = tex->Desc();
++    if (!(d->Usage & D3DUSAGE_RENDERTARGET) || d->Pool != D3DPOOL_DEFAULT
++        || d->Format != D3D9Format::A8R8G8B8 || d->MultiSample != D3DMULTISAMPLE_NONE
++        || d->ArraySize != 1 || d->MipLevels != 1 || d->Depth != 1
++        || d->IsBackBuffer || d->IsAttachmentOnly || d->IsLockable || d->ImageUsage
++        || tex->GetImage()->info().sharing.mode != DxvkSharedHandleMode::None)
++      return 0;
++    return tex->GetImage()->cookie();
++  }
++
++  void D3D9DeviceEx::ForgetPlane(D3D9CommonTexture* texture) {
++    if (!texture || !texture->GetImage()) return;
++    const auto key = texture->GetImage()->cookie();
++    auto& tag = m_emptyPlanes[key % m_emptyPlanes.size()];
++    if (tag == key) tag = 0;
++  }
++
++  bool D3D9DeviceEx::MarkEmptyPlane(D3D9CommonTexture* texture, bool zero) {
++    if (!zero) {
++      ForgetPlane(texture);
++      return false;
++    }
++    const auto key = planeKey(texture);
++    if (!key) return false;
++    auto& tag = m_emptyPlanes[key % m_emptyPlanes.size()];
++    if (tag == key) {
++      ++byonix::local().emptyClears;
++      return true;
++    }
++    tag = key;
++    return false;
++  }
++
++  bool D3D9DeviceEx::SkipEmptyPlane() {
++    // A fixed-function alpha test that rejects 0 cannot emit a fragment
++    // when the only texture is transparent and the alpha op preserves 0.
++    if (m_state.pixelShader != nullptr || m_state.vertexShader != nullptr)
++      return false;
++    const auto& rs = m_state.renderStates;
++    const auto* dst = GetCommonTexture(m_state.renderTargets[0].ptr());
++    if (!dst || dst->Desc()->MultiSample != D3DMULTISAMPLE_NONE
++        || !rs[D3DRS_ALPHATESTENABLE] || rs[D3DRS_ZENABLE] || rs[D3DRS_STENCILENABLE])
++      return false;
++    const auto& stage = m_state.textureStages[0];
++    const auto& sampler = m_state.samplerStates[0];
++    const auto& next = m_state.textureStages[1];
++    if (rs[D3DRS_ALPHAFUNC] != D3DCMP_GREATER)
++      return false;
++    if (stage[DXVK_TSS_COLOROP] != D3DTOP_MODULATE
++        || next[DXVK_TSS_COLOROP] != D3DTOP_DISABLE
++        || stage[DXVK_TSS_RESULTARG] != D3DTA_CURRENT
++        || sampler[D3DSAMP_ADDRESSU] == D3DTADDRESS_BORDER
++        || sampler[D3DSAMP_ADDRESSV] == D3DTADDRESS_BORDER)
++      return false;
++    const auto op = stage[DXVK_TSS_ALPHAOP];
++    const bool a = stage[DXVK_TSS_ALPHAARG1] == D3DTA_TEXTURE;
++    const bool b = stage[DXVK_TSS_ALPHAARG2] == D3DTA_TEXTURE;
++    if (!((op == D3DTOP_SELECTARG1 && a) || (op == D3DTOP_SELECTARG2 && b)
++        || (op == D3DTOP_MODULATE && (a || b))))
++      return false;
++    const auto key = planeKey(GetCommonTexture(m_state.textures[0]));
++    if (!key || m_emptyPlanes[key % m_emptyPlanes.size()] != key) return false;
++    ++byonix::local().emptyDraws;
++    return true;
++  }
+ 
+   HRESULT STDMETHODCALLTYPE D3D9DeviceEx::Clear(
+           DWORD    Count,
+@@ -2024,9 +2111,14 @@
+           const auto& rtv = rts->GetRenderTargetView(srgb);
+ 
+           if (likely(rtv != nullptr)) {
++            D3D9CommonTexture* dstTexture = rts->GetCommonTexture();
++            if (byonix::config().native && MarkEmptyPlane(dstTexture,
++                !Color && !Count && !offset.x && !offset.y
++                && extent.width == dstTexture->Desc()->Width
++                && extent.height == dstTexture->Desc()->Height))
++              continue;
+             ClearImageView(alignment, offset, extent, rtv, VK_IMAGE_ASPECT_COLOR_BIT, clearValueColor);
+ 
+-            D3D9CommonTexture* dstTexture = rts->GetCommonTexture();
+ 
+             if (dstTexture->IsAutomaticMip())
+               MarkTextureMipsDirty(dstTexture);
+@@ -3083,6 +3175,10 @@
+ 
+     if (unlikely(!PrimitiveCount || !NumVertices))
+       return D3D_OK;
++    if (byonix::config().native && PrimitiveCount == 2
++        && PrimitiveType == D3DPT_TRIANGLELIST && SkipEmptyPlane())
++      return D3D_OK;
++
+ 
+     bool dynamicSysmemVBOs = false;
+     bool dynamicSysmemIBO = false;
+@@ -4908,7 +5004,7 @@
+         ExecuteFlush(false);
+         SynchronizeCsThread(SequenceNumber);
+ 
+-        m_dxvkDevice->waitForResource(Resource, access);
++        { byonix::Span timer(byonix::GPU); m_dxvkDevice->waitForResource(Resource, access); }
+       }
+     }
+ 
+@@ -4954,6 +5050,7 @@
+             D3DLOCKED_BOX*          pLockedBox,
+       const D3DBOX*                 pBox,
+             DWORD                   Flags) {
++    byonix::Span byonixScope(byonix::Image);
+     D3D9DeviceLock lock = LockDevice();
+ 
+     UINT Subresource = pResource->CalcSubresource(Face, MipLevel);
+@@ -5131,9 +5228,12 @@
+             cLevelExtent);
+         });
+         TrackTextureMappingBufferSequenceNumber(pResource, Subresource);
++        byonix::copied(levelExtent.width, levelExtent.height);
+       }
+ 
+       // Wait until the buffer is idle which may include the copy (and resolve) we just issued.
++      const bool largeMap = desc.Width >= 480 && desc.Height >= 320;
++      byonix::Span byonixWait(largeMap ? byonix::Large : byonix::Small);
+       if (!WaitForResource(*mappedBuffer, pResource->GetMappingBufferSequenceNumber(Subresource), Flags))
+         return D3DERR_WASSTILLDRAWING;
+     }
+@@ -5213,6 +5313,7 @@
+         UINT                    Face,
+         UINT                    MipLevel) {
+     D3D9DeviceLock lock = LockDevice();
++    if (byonix::config().native) ForgetPlane(pResource);
+ 
+     UINT Subresource = pResource->CalcSubresource(Face, MipLevel);
+ 
+@@ -5454,6 +5555,7 @@
+           UINT                    SizeToLock,
+           void**                  ppbData,
+           DWORD                   Flags) {
++    byonix::Span byonixScope(byonix::Buffer);
+     D3D9DeviceLock lock = LockDevice();
+ 
+     if (unlikely(ppbData == nullptr))
+@@ -5910,6 +6012,7 @@
+ 
+ 
+   void D3D9DeviceEx::SynchronizeCsThread(uint64_t SequenceNumber) {
++    byonix::Span byonixScope(byonix::CS);
+     D3D9DeviceLock lock = LockDevice();
+ 
+     // Dispatch current chunk so that all commands
+@@ -6164,7 +6267,7 @@
+     // If necessary, block calling thread until the
+     // Vulkan queue submission is performed.
+     if (Synchronize9On12)
+-      m_dxvkDevice->waitForSubmission(&m_submitStatus);
++      { byonix::Span timer(byonix::Submit); m_dxvkDevice->waitForSubmission(&m_submitStatus); }
+ 
+     // Notify the device that the context has been flushed,
+     // this resets some resource initialization heuristics.
+@@ -6199,6 +6302,7 @@
+ 
+   void D3D9DeviceEx::EndFrame(Rc<DxvkLatencyTracker> LatencyTracker) {
+     D3D9DeviceLock lock = LockDevice();
++    if (byonix::config().native) m_emptyPlanes.fill(0);
+ 
+     EmitCs<false>([
+       cTracker = std::move(LatencyTracker)
+@@ -7363,6 +7467,11 @@
+ 
+ 
+   void D3D9DeviceEx::PrepareDraw(D3DPRIMITIVETYPE PrimitiveType, bool UploadVBOs, bool UploadIBO) {
++    if (byonix::config().native) {
++      for (const auto& rt : m_state.renderTargets)
++        if (rt != nullptr) ForgetPlane(rt->GetCommonTexture());
++    }
++
+     // Need to update texture masks for FFPS early so that we properly track hazards
+     if (unlikely(!UseProgrammablePS()) && m_dirty.test(D3D9DeviceDirtyFlag::FFPixelShader))
+       UpdateFixedFunctionPS();
+@@ -8631,6 +8740,7 @@
+ 
+ 
+   void D3D9DeviceEx::ResetState(D3DPRESENT_PARAMETERS* pPresentationParameters) {
++    m_emptyPlanes.fill(0);
+     SetDepthStencilSurface(nullptr);
+ 
+     for (uint32_t i = 0; i < caps::MaxSimultaneousRenderTargets; i++)
+--- a/src/d3d9/d3d9_device.h
++++ b/src/d3d9/d3d9_device.h
+@@ -1222,6 +1222,13 @@
+             D3D9ConstantBufferLayout  BoolLayout);
+ 
+   private:
++    // Per device, accessed only under the D3D9 device lock. Never retain a
++    // texture or trust a recycled pointer. Collisions just evict a hint.
++    std::array<uint64_t, 512> m_emptyPlanes = {};
++    void ForgetPlane(D3D9CommonTexture* texture);
++    bool SkipEmptyPlane();
++    bool MarkEmptyPlane(D3D9CommonTexture* texture, bool zero);
++    unsigned m_skippedPlanes = 0, m_skippedClears = 0;
+ 
+     template<bool AllowFlush = true, typename Cmd>
+     void EmitCs(Cmd&& command) {
+--- a/src/d3d9/d3d9_query.cpp
++++ b/src/d3d9/d3d9_query.cpp
+@@ -1,6 +1,8 @@
+ #include "d3d9_query.h"
+ 
+ #include "d3d9_device.h"
++
++#include "byonix.h"
+ 
+ namespace dxvk {
+ 
+@@ -127,6 +129,7 @@
+ 
+ 
+   HRESULT STDMETHODCALLTYPE D3D9Query::GetData(void* pData, DWORD dwSize, DWORD dwGetDataFlags) {
++    byonix::Span byonixScope(byonix::Query);
+     D3D9DeviceLock lock = m_parent->LockDevice();
+ 
+     bool flush = dwGetDataFlags & D3DGETDATA_FLUSH;
+--- a/src/d3d9/d3d9_surface.cpp
++++ b/src/d3d9/d3d9_surface.cpp
+@@ -5,6 +5,8 @@
+ #include "d3d9_device.h"
+ 
+ #include "../util/util_win32_compat.h"
++
++#include "byonix.h"
+ 
+ namespace dxvk {
+ 
+@@ -126,6 +128,7 @@
+   }
+ 
+   HRESULT STDMETHODCALLTYPE D3D9Surface::LockRect(D3DLOCKED_RECT* pLockedRect, CONST RECT* pRect, DWORD Flags) {
++    byonix::Span byonixScope(byonix::Lock);
+     if (unlikely(pLockedRect == nullptr))
+       return D3DERR_INVALIDCALL;
+ 
+@@ -205,6 +208,7 @@
+   }
+ 
+   HRESULT STDMETHODCALLTYPE D3D9Surface::GetDC(HDC *phDC) {
++    byonix::Span byonixScope(byonix::DC);
+     if (unlikely(phDC == nullptr))
+       return D3DERR_INVALIDCALL;
+ 
+@@ -246,6 +250,7 @@
+   }
+ 
+   HRESULT STDMETHODCALLTYPE D3D9Surface::ReleaseDC(HDC hDC) {
++    byonix::Span byonixScope(byonix::Release);
+     if (unlikely(m_hdc == nullptr || m_hdc != hDC))
+       return D3DERR_INVALIDCALL;
+ 
+--- a/src/d3d9/d3d9_swapchain.cpp
++++ b/src/d3d9/d3d9_swapchain.cpp
+@@ -5,7 +5,11 @@
+ #include "d3d9_hud.h"
+ #include "d3d9_window.h"
+ 
++#include "byonix.h"
++
+ namespace dxvk {
++#include "byonix_map.h"
++
+ 
+   static uint16_t MapGammaControlPoint(float x) {
+     if (x < 0.0f) x = 0.0f;
+@@ -110,6 +114,7 @@
+           HWND     hDestWindowOverride,
+     const RGNDATA* pDirtyRegion,
+           DWORD    dwFlags) {
++    byonix::Span byonixScope(byonix::Present);
+     D3D9DeviceLock lock = m_parent->LockDevice();
+ 
+     m_parent->SetMostRecentlyUsedSwapchain(this);
+@@ -153,6 +158,15 @@
+     if (!UpdateWindowCtx())
+       return D3D_OK;
+ 
++    // A previous map Present may have yielded to the owning message loop.
++    // Always settle that exact throttle fence before another presentation,
++    // including switches to GDI. Never skip resource or WSI synchronisation.
++    if (m_wctx->deferred) {
++      byonix::Span timer(byonix::Latency);
++      m_wctx->frameLatencySignal->wait(m_wctx->deferred);
++      m_wctx->deferred = 0;
++    }
++
+     if (options->deferSurfaceCreation && IsDeviceReset(m_wctx))
+       m_wctx->presenter->invalidateSurface();
+ 
+@@ -181,15 +195,41 @@
+     }
+ 
+ #ifdef _WIN32
+-    const bool useGDIFallback = m_partialCopy && !SwapWithFrontBuffer();
+-    if (useGDIFallback)
++    const bool useGDI = m_partialCopy && !SwapWithFrontBuffer();
++    const auto& pc = byonix::config();
++    const LONG pw = m_dstRect.right - m_dstRect.left, ph = m_dstRect.bottom - m_dstRect.top;
++    const auto ww = LONG(m_swapchainExtent.width), wh = LONG(m_swapchainExtent.height);
++    const bool map = pc.enabled && pw >= 480 && ph >= 320;
++    if (map) {
++      static thread_local RECT prev = {};
++      if (!EqualRect(&prev, &m_dstRect)) {
++        char buf[360];
++        int n=std::snprintf(buf,sizeof(buf),"Byonix surface partial=%d gdi=%d child=%d win=%ldx%ld back=%ux%u src=%ld,%ld,%ld,%ld dst=%ld,%ld,%ld,%ld\n",
++          m_partialCopy,useGDI,!!(GetWindowLongW(window,GWL_STYLE)&WS_CHILD),ww,wh,
++          m_presentParams.BackBufferWidth,m_presentParams.BackBufferHeight,
++          m_srcRect.left,m_srcRect.top,m_srcRect.right,m_srcRect.bottom,m_dstRect.left,m_dstRect.top,m_dstRect.right,m_dstRect.bottom);
++        if(n>0 && n<int(sizeof(buf))) byonix::write(buf,n);
++        prev=m_dstRect;
++      }
++    }
++    // A centred back buffer in an opaque child is BYOND's map. Leave
++    // partial dirty regions and updates to unrelated controls on GDI.
++    const bool candidate = map && byonix::mapEnabled() && (std::abs(ww-m_dstRect.right-m_dstRect.left)<=1)
++      && (std::abs(wh-m_dstRect.bottom-m_dstRect.top)<=1)
++      && m_srcRect.left>=0 && m_srcRect.top>=0 && m_srcRect.right>m_srcRect.left && m_srcRect.bottom>m_srcRect.top
++      && unsigned(m_srcRect.right)<=m_presentParams.BackBufferWidth && unsigned(m_srcRect.bottom)<=m_presentParams.BackBufferHeight && (GetWindowLongW(window,GWL_STYLE)&WS_CHILD)
++      && m_presentParams.Windowed && m_dstRect.left>=0 && m_dstRect.top>=0 && m_dstRect.right<=ww && m_dstRect.bottom<=wh && !pDirtyRegion;
++    if (map) byonix::tick(pw,ph);
++    if (useGDI && !candidate)
+       return PresentImageGDI(m_window);
++#else
++    const bool candidate = false;
+ #endif
+ 
+     try {
+       UpdateWindowedRefreshRate();
+       UpdateTargetFrameRate(presentInterval);
+-      PresentImage(presentInterval);
++      PresentImage(presentInterval,candidate);
+       return D3D_OK;
+     } catch (const DxvkError& e) {
+       Logger::err(e.message());
+@@ -840,7 +880,7 @@
+   }
+ 
+ 
+-  void D3D9SwapChainEx::PresentImage(UINT SyncInterval) {
++  void D3D9SwapChainEx::PresentImage(UINT SyncInterval, bool map) {
+     m_parent->EndFrame(m_latencyTracker);
+     m_parent->Flush();
+ 
+@@ -857,7 +897,7 @@
+     PresenterSync sync = { };
+     Rc<DxvkImage> backBuffer;
+ 
+-    status = m_wctx->presenter->acquireNextImage(sync, backBuffer);
++    { byonix::Span timer(byonix::Acquire); status = m_wctx->presenter->acquireNextImage(sync, backBuffer); }
+ 
+     if (status >= 0 && status != VK_NOT_READY) {
+       VkRect2D srcRect = {
+@@ -884,6 +924,7 @@
+       viewInfo.layerCount = 1u;
+ 
+       m_parent->EmitCs([
++        cMap            = map,
+         cDevice         = m_device,
+         cPresenter      = m_wctx->presenter,
+         cBlitter        = m_blitter,
+@@ -907,8 +948,13 @@
+         // Blit back buffer onto Vulkan swap chain
+         auto contextObjects = ctx->beginExternalRendering();
+ 
+-        cBlitter->present(contextObjects, VkClearColorValue(),
+-          cDstView, cDstRect, cSrcView, cSrcRect);
++        if (cMap && byonixPresentMap(contextObjects,cDstView,cDstRect,cSrcView,cSrcRect)) {
++          byonix::direct.fetch_add(1,std::memory_order_relaxed);
++        } else {
++          cBlitter->present(contextObjects, VkClearColorValue(),
++            cDstView, cDstRect, cSrcView, cSrcRect);
++          if(cMap) byonix::composed.fetch_add(1,std::memory_order_relaxed);
++        }
+ 
+         // Submit command list and present
+         ctx->synchronizeWsi(cSync);
+@@ -927,7 +973,43 @@
+         m_latencyTracker->discardTimings();
+     }
+ 
+-    SyncFrameLatency();
++    {
++      byonix::Span timer(byonix::Latency);
++      const auto target = m_wctx->frameId - GetActualFrameLatency();
++      auto signal = m_wctx->frameLatencySignal;
++      // For a GPU that is keeping up, the lightweight fence is cheaper
++      // than arming a Win32 wait for a few microseconds. Only subscribe
++      // for a short run after a real stall. No extra waits for idle maps.
++      bool pending = map && signal->value() < target;
++      if (m_wctx->wakeBudget) m_wctx->wakeBudget--;
++      if (pending && m_wctx->wakeBudget && status == VK_SUCCESS && !m_latencyTracker) {
++        if (!m_wctx->ownerThread)
++          m_wctx->ownerThread = GetWindowThreadProcessId(m_window, nullptr);
++        if (m_wctx->ownerThread == GetCurrentThreadId()) {
++          if (!m_wctx->inputWake) m_wctx->inputWake = std::make_shared<ByonixWake>();
++          auto life = m_wctx->inputWake;
++          if (life->event) {
++            // Callback owns the event even when the window is destroyed on input.
++            // Recheck the fence after each signal, including any late callback.
++            signal->setCallback(target,[life]{ SetEvent(life->event); });
++            byonix::local().ready++;
++            while (signal->value() < target) {
++              DWORD r=MsgWaitForMultipleObjectsEx(1,&life->event,INFINITE,
++                  QS_KEY | QS_MOUSEBUTTON, MWMO_INPUTAVAILABLE);
++              if (r==WAIT_OBJECT_0) continue;
++              if (r==WAIT_OBJECT_0+1 && signal->value()<target) {
++                m_wctx->deferred=target;
++                byonix::local().wake++;
++              }
++              break;
++            }
++          }
++        }
++      }
++      if (!m_wctx->deferred) SyncFrameLatency();
++      if (pending && byonix::Clock::now()-timer.start >= std::chrono::microseconds(400))
++        m_wctx->wakeBudget=16;
++    }
+ 
+     DxvkLatencyStats latencyStats = { };
+ 
+@@ -1006,7 +1088,7 @@
+         std::forward_as_tuple(m_window),
+         std::forward_as_tuple()).first;
+ 
+-      entry->second.frameLatencySignal = new sync::Fence(entry->second.frameId);
++      entry->second.frameLatencySignal = new sync::CallbackFence(entry->second.frameId);
+       entry->second.presenter = CreatePresenter(m_window, entry->second.frameLatencySignal);
+ 
+       if (m_presentParams.hDeviceWindow == m_window && m_latencyTracking)
+--- a/src/d3d9/d3d9_swapchain.h
++++ b/src/d3d9/d3d9_swapchain.h
+@@ -14,6 +14,7 @@
+ #include "../wsi/wsi_monitor.h"
+ 
+ #include <vector>
++#include <memory>
+ 
+ namespace dxvk {
+ 
+@@ -50,11 +51,23 @@
+     D3D9SwapChainEx *m_swapchain;
+   };
+ 
++  struct ByonixWake {
++    HANDLE event = CreateEventW(nullptr,FALSE,FALSE,nullptr);
++    ~ByonixWake() { if (event) CloseHandle(event); }
++    ByonixWake() = default;
++    ByonixWake(const ByonixWake&) = delete;
++    ByonixWake& operator=(const ByonixWake&) = delete;
++  };
++
+   struct D3D9WindowContext {
+     Rc<Presenter>                  presenter;
+ 
+     uint64_t                       frameId = D3D9DeviceEx::MaxFrameLatency;
+-    Rc<sync::Fence>                frameLatencySignal;
++    Rc<sync::CallbackFence>        frameLatencySignal;
++    std::shared_ptr<ByonixWake>      inputWake;
++    uint64_t                       deferred = 0;
++    DWORD                          ownerThread = 0;
++    uint32_t                       wakeBudget = 0;
+ 
+     uint32_t                       deviceResetCounter = 0u;
+   };
+@@ -188,7 +201,7 @@
+ 
+     D3D9VkExtSwapchain m_swapchainExt;
+ 
+-    void PresentImage(UINT PresentInterval);
++    void PresentImage(UINT PresentInterval, bool map);
+ 
+     Rc<Presenter> CreatePresenter(
+             HWND                Window,
+--- /dev/null
++++ b/src/d3d9/byonix.h
+@@ -0,0 +1,132 @@
++#pragma once
++#include <chrono>
++#include <algorithm>
++#include <atomic>
++#include <cstdio>
++#include <cstdint>
++
++// Thread-local, aggregate only. Times are inclusive. No frame pixels or addresses in logs.
++namespace byonix {
++inline std::atomic_uint direct{0}, composed{0};
++using Clock = std::chrono::steady_clock;
++enum Stage { RT, DC, Release, Lock, Image, Buffer, Query, Present, Scene, CS, GPU, Submit, Large, Small, Acquire, Latency, Total };
++inline constexpr const char* names[] = {"rt","dc","release","rect","image","buffer","query","present","scene","cs","gpu","submit","large","small","acquire","latency"};
++// The GUI process started by BYOND can have an invalid Win32 stderr handle.
++// One small file per profile, truncated on Dream Seeker startup. No pixel data.
++inline HANDLE output() {
++  static HANDLE fd = [] {
++    wchar_t file[MAX_PATH] = {};
++    auto size = GetEnvironmentVariableW(L"BYONIX_DXVK_LOG",file,MAX_PATH);
++    if (size && size < MAX_PATH) {
++      HANDLE h = CreateFileW(file,GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_DELETE,
++                             nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
++      if (h != INVALID_HANDLE_VALUE) return h;
++    }
++    return GetStdHandle(STD_ERROR_HANDLE);
++  }();
++  return fd;
++}
++inline void write(const char* line,DWORD bytes) {
++  DWORD written;
++  WriteFile(output(),line,bytes,&written,nullptr);
++}
++struct Config {
++  bool enabled = false, early = false, native = false, compare = false;
++  Config() {
++    wchar_t file[MAX_PATH] = {};
++    auto size=GetModuleFileNameW(nullptr,file,MAX_PATH);
++    if (!size || size>=MAX_PATH) return;
++    auto *sep=wcsrchr(file,L'\\');
++    if (_wcsicmp(sep ? sep+1 : file,L"dreamseeker.exe")) return;
++    char value[8] = {};
++    auto n=GetEnvironmentVariableA("BYONIX_DXVK",value,sizeof(value));
++    enabled=n==1 && value[0]>='1' && value[0]<='3';native=enabled && value[0]=='3';
++    early=enabled && value[0]=='2';
++    compare=native && GetEnvironmentVariableA("BYONIX_DXVK_COMPARE",value,sizeof(value))==1 && value[0]=='1';
++    if(enabled) write("Byonix D3D9 active\n",17);
++  }
++};
++inline const Config& config() {
++  static const Config conf;
++  return conf;
++}
++// Diagnostic A/B run only. Same scene and process, no second network login.
++// Delay the first WSI present, never switch back to GDI on a timer.
++inline bool mapEnabled() {
++  if (!config().native) return false;
++  if (!config().compare) return true;
++  static const auto initial = Clock::now();
++  return Clock::now() - initial >= std::chrono::seconds(40);
++}
++struct Record { uint64_t ns=0, peak=0; unsigned count=0; };
++struct Log {
++  Record records[Total];
++  Clock::time_point start=Clock::now();
++  unsigned frames=0, intervals[1024]={}, width=0, height=0;
++  uint64_t dt=0;
++  unsigned wake=0, ready=0, peak=0, longFrames=0;
++  unsigned emptyDraws=0, emptyClears=0;
++  unsigned depth=0, copies=0, early=0, w=0,h=0;
++  void publish(Clock::time_point end) {
++    auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(end-start).count();
++    if (ms<2000) return;
++    char line[1600];
++    int p=std::snprintf(line,sizeof(line),"Byonix dxvk tid=%lu ms=%llu copies=%u early=%u extent=%ux%u",
++        GetCurrentThreadId(),(unsigned long long)ms,copies,early,w,h);
++    for (unsigned i=0;i<Total && p>0 && p<1450;i++) {
++      auto r=records[i];
++      p+=std::snprintf(line+p,sizeof(line)-p," %s=%u/%llu/%llu",names[i],r.count,
++          (unsigned long long)(r.ns/1000),(unsigned long long)(r.peak/1000));
++    }
++    if(frames && p>0 && p<1400) {
++      auto count=std::min(frames,1024u);
++      std::sort(intervals,intervals+count);
++      p+=std::snprintf(line+p,sizeof(line)-p," map=%ux%u frames=%u avg=%llu p95=%u direct=%u compose=%u wake=%u ready=%u p99=%u longest=%u slow=%u emptyDraws=%u emptyClears=%u",
++          width,height,frames,(unsigned long long)(dt/frames),intervals[(count*95-1)/100],
++          direct.exchange(0),composed.exchange(0),wake,ready,intervals[(count*99-1)/100],peak,longFrames,emptyDraws,emptyClears);
++    }
++    if(p>0 && p<int(sizeof(line))) {
++      line[p++]='\n';
++      write(line,p);
++    }
++    *this=Log();
++  }
++};
++inline Log& local() { static thread_local Log log; return log; }
++inline void tick(unsigned w, unsigned h) {
++  static thread_local auto prev=Clock::now();
++  auto now=Clock::now();
++  auto us=std::chrono::duration_cast<std::chrono::microseconds>(now-prev).count();
++  prev=now;
++  if(us<=0 || us>1000000) return;
++  auto& log=local();log.width=w;log.height=h;
++  log.intervals[log.frames++%1024]=unsigned(us);log.dt+=us;
++  log.peak=std::max(log.peak,unsigned(us));
++  log.longFrames+=us>33333;
++}
++struct Span {
++  Stage stage;
++  Clock::time_point start;
++  explicit Span(Stage s):stage(s) {
++    // Keep counters for frequent operations. Their full timers remain
++    // available in DXVK Trace without clock reads on the normal map path.
++    if(config().native && (s==Scene || s==Buffer)) {
++      ++local().records[s].count;
++      stage=Total;
++    } else if(config().enabled) { ++local().depth;start=Clock::now(); }
++  }
++  ~Span() {
++    if(stage==Total || !config().enabled) return;
++    auto end=Clock::now();
++    uint64_t dt=std::chrono::duration_cast<std::chrono::nanoseconds>(end-start).count();
++    auto& l=local();auto& r=l.records[stage];
++    r.count++;r.ns+=dt;if(r.peak<dt)r.peak=dt;
++    if(!--l.depth) l.publish(end);
++  }
++};
++inline void copied(unsigned w,unsigned h) {
++  if(!config().enabled)return;
++  auto& log=local();log.copies++;
++  if(w>=log.w){log.w=w;log.h=h;}
++}
++}
+--- /dev/null
++++ b/src/d3d9/byonix_map.h
+@@ -0,0 +1,77 @@
++#pragma once
++// Included inside namespace dxvk. This path owns only the acquired SDR map image.
++// All ordinary DXVK resource tracking, WSI semaphores and presentation remain in use.
++static bool byonixPresentMap(const Rc<DxvkCommandList>& cmd,
++    const Rc<DxvkImageView>& dst, VkRect2D d,
++    const Rc<DxvkImageView>& src, VkRect2D s) {
++  const auto& from = src->image()->info();
++  const auto& to   = dst->image()->info();
++  auto bgra = [](VkFormat f) {
++    return f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_B8G8R8A8_SRGB;
++  };
++  auto inside = [](VkRect2D r, VkExtent3D e) {
++    return r.offset.x >= 0 && r.offset.y >= 0 && r.extent.width && r.extent.height
++        && r.extent.width <= e.width && r.extent.height <= e.height
++        && uint32_t(r.offset.x) <= e.width-r.extent.width && uint32_t(r.offset.y) <= e.height-r.extent.height;
++  };
++  if (!bgra(from.format) || !bgra(to.format)
++   || from.colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR || to.colorSpace != from.colorSpace
++   || !(from.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || !(to.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)
++   || from.sampleCount != VK_SAMPLE_COUNT_1_BIT || to.sampleCount != VK_SAMPLE_COUNT_1_BIT
++   || from.layout == VK_IMAGE_LAYOUT_UNDEFINED || to.layout != VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
++   || from.numLayers != 1 || from.mipLevels != 1 || to.numLayers != 1 || to.mipLevels != 1
++   || s.extent.width != d.extent.width || s.extent.height != d.extent.height
++   || !inside(s,from.extent) || !inside(d,to.extent)) return false;
++  constexpr auto cb = DxvkCmdBuffer::ExecBuffer;
++  constexpr auto transfer = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
++  constexpr auto all = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++  constexpr auto rw = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
++  VkImageMemoryBarrier2 b[2] = {};
++  for(auto& barrier:b) {
++    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
++    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    barrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1 };
++  }
++  b[0].image = src->image()->handle();
++  b[1].image = dst->image()->handle();
++  const VkImageLayout read = src->image()->pickLayout(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
++  const VkImageLayout write = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++  auto transition = [](VkImageMemoryBarrier2& r,VkImageLayout oldLayout,VkImageLayout newLayout,
++        VkPipelineStageFlags2 before,VkAccessFlags2 out,VkPipelineStageFlags2 after,VkAccessFlags2 in) {
++    r.oldLayout=oldLayout; r.newLayout=newLayout;
++    r.srcStageMask=before; r.srcAccessMask=out; r.dstStageMask=after; r.dstAccessMask=in;
++  };
++  VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
++  dep.imageMemoryBarrierCount=2;dep.pImageMemoryBarriers=b;
++  transition(b[0],from.layout,read,all,rw,transfer,VK_ACCESS_2_TRANSFER_READ_BIT);
++  transition(b[1],VK_IMAGE_LAYOUT_UNDEFINED,write,all,0,transfer,VK_ACCESS_2_TRANSFER_WRITE_BIT);
++  cmd->cmdPipelineBarrier(cb,&dep);
++
++  // The acquired image has undefined contents. A one-pixel margin is common
++  // with BYOND. Clear all padding on every image, including after a resize.
++  if (d.extent.width != to.extent.width || d.extent.height != to.extent.height) {
++    VkClearColorValue black = {};
++    black.float32[3]=1.0f;
++    cmd->cmdClearColorImage(cb,b[1].image,write,&black,1,&b[1].subresourceRange);
++    transition(b[1],write,write,transfer,VK_ACCESS_2_TRANSFER_WRITE_BIT,transfer,VK_ACCESS_2_TRANSFER_WRITE_BIT);
++    dep.imageMemoryBarrierCount=1;dep.pImageMemoryBarriers=&b[1];
++    cmd->cmdPipelineBarrier(cb,&dep);
++  }
++  VkImageCopy2 region = { VK_STRUCTURE_TYPE_IMAGE_COPY_2 };
++  region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
++  region.srcOffset = {s.offset.x,s.offset.y,0};
++  region.dstOffset = {d.offset.x,d.offset.y,0};
++  region.extent = {s.extent.width,s.extent.height,1};
++  VkCopyImageInfo2 copy = { VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2 };
++  copy.srcImage=b[0].image;copy.dstImage=b[1].image;
++  copy.srcImageLayout=read;copy.dstImageLayout=write;
++  copy.regionCount=1;copy.pRegions=&region;
++  cmd->cmdCopyImage(cb,&copy);
++  transition(b[0],read,from.layout,transfer,VK_ACCESS_2_TRANSFER_READ_BIT,all,rw);
++  transition(b[1],write,to.layout,transfer,VK_ACCESS_2_TRANSFER_WRITE_BIT,all,VK_ACCESS_2_MEMORY_READ_BIT);
++  dep.imageMemoryBarrierCount=2;dep.pImageMemoryBarriers=b;
++  cmd->cmdPipelineBarrier(cb,&dep);
++  cmd->track(src->image(),DxvkAccess::Read);
++  cmd->track(dst->image(),DxvkAccess::Write);
++  return true;
++}
+--- a/src/util/util_fps_limiter.cpp
++++ b/src/util/util_fps_limiter.cpp
+@@ -68,6 +68,32 @@
+     // that can be written by setTargetFrameRate
+     lock.unlock();
+ 
++#ifdef _WIN32
++    // Wine supplies sub-millisecond NtDelayExecution. Reserve only the last
++    // 100 us for fine alignment instead of spinning for multiple milliseconds.
++    static const bool byonix = env::getEnvVar("BYONIX_DXVK")=="3" &&
++        !_stricmp(env::getExeName().c_str(),"dreamseeker.exe");
++    if (byonix) {
++      using Delay = LONG (NTAPI*)(BOOLEAN, LARGE_INTEGER*);
++      static const auto delay = reinterpret_cast<Delay>(
++        GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"NtDelayExecution"));
++      if (delay && m_nextFrame > t1 + 100us) {
++        LARGE_INTEGER relative;
++        relative.QuadPart = -std::chrono::duration_cast<TimerDuration>(
++            m_nextFrame - t1 - 100us).count()/100;
++        if (relative.QuadPart < 0) delay(FALSE,&relative);
++      }
++      auto end = dxvk::high_resolution_clock::now();
++      if (end < m_nextFrame) Sleep::sleepUntil(end,m_nextFrame);
++      end = dxvk::high_resolution_clock::now();
++      // A stalled frame cannot be fixed by several back-to-back short ones.
++      if (m_nextFrame==TimePoint() || end>=m_nextFrame+interval)
++        m_nextFrame=end+interval;
++      else
++        m_nextFrame=std::max(m_nextFrame+interval,end+interval*3/4);
++      return;
++    }
++#endif
+     if (t1 < m_nextFrame)
+       Sleep::sleepUntil(t1, m_nextFrame);
+ 

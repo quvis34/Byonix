@@ -1,0 +1,11 @@
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -2320,6 +2320,8 @@
+ static void source_virt_to_raw_ratio( struct source *source, UINT *num, UINT *den )
+ {
+     *num = *den = 1;
++    if (!source->physical.dmPelsWidth || !source->current.dmPelsWidth ||
++        !source->physical.dmPelsHeight || !source->current.dmPelsHeight) return;
+ 
+     if (source->physical.dmPelsWidth * source->current.dmPelsHeight <=
+         source->physical.dmPelsHeight * source->current.dmPelsWidth)

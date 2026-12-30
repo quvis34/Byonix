@@ -1,0 +1,20 @@
+--- a/server/window.c
++++ b/server/window.c
+@@ -1316,13 +1316,16 @@
+ static struct region *get_visible_region( struct window *win, unsigned int flags )
+ {
+     struct region *tmp = NULL, *region;
++    struct window *parent;
+     int offset_x, offset_y;
+ 
+     if (!(region = create_empty_region())) return NULL;
+ 
+     /* first check if all ancestors are visible */
+ 
+-    if (!is_visible( win )) return region;  /* empty region */
++    if (!is_visible( win )) return region;
++    for (parent = win->parent; parent && !is_desktop_window( parent ); parent = parent->parent)
++        if (!is_visible( parent ) || is_minimized( parent )) return region;
+ 
+     if (is_desktop_window( win ))
+     {

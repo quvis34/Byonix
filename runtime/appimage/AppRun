@@ -1,0 +1,29 @@
+#!/bin/sh
+# Entry point for the Byonix AppImage. All runtime paths stay inside AppDir.
+set -eu
+APPDIR="${APPDIR:-$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)}"
+if [ ! -x "$APPDIR/usr/bin/python3" ]; then
+    echo "Byonix: bundled Python is missing from the AppImage." >&2
+    exit 1
+fi
+export BYONIX_QT_ROOT="$APPDIR/usr"
+export PYTHONHOME="$APPDIR/usr"
+export PYTHONNOUSERSITE=1
+export PYTHONDONTWRITEBYTECODE=1
+export PATH="$APPDIR/usr/bin:$PATH"
+export LD_LIBRARY_PATH="$APPDIR/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export QT_PLUGIN_PATH="$APPDIR/usr/lib/qt6/plugins"
+export QML_IMPORT_PATH="$APPDIR/usr/lib/qt6/qml"
+export QML2_IMPORT_PATH="$APPDIR/usr/lib/qt6/qml"
+export QTWEBENGINEPROCESS_PATH="$APPDIR/usr/lib/qt6/QtWebEngineProcess"
+export QTWEBENGINE_RESOURCES_PATH="$APPDIR/usr/share/qt6/resources"
+export QTWEBENGINE_LOCALES_PATH="$APPDIR/usr/share/qt6/translations/qtwebengine_locales"
+if [ -n "${APPIMAGE:-}" ]; then
+    export BYONIX_APPIMAGE="$APPIMAGE"
+fi
+BYONIX_BUILD=""
+if [ -r "$APPDIR/.byonix-build" ]; then
+    IFS= read -r BYONIX_BUILD < "$APPDIR/.byonix-build" || true
+fi
+export BYONIX_BUILD
+exec "$APPDIR/usr/bin/python3" -B "$APPDIR/usr/share/byonix/runtime/appimage_boot.py" "$@"

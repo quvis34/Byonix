@@ -1,0 +1,17 @@
+name: tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  unittest:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-pyqt6 python3-pyqt6.qtwebengine libqt6svg6
+      - name: Run tests
+        run: QT_QPA_PLATFORM=offscreen python3 -B -m unittest discover tests

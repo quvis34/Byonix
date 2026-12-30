@@ -1,0 +1,146 @@
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -419,6 +419,8 @@
+ struct x11drv_thread_data
+ {
+     Display *display;
++    BOOL     byonix_origin_valid;
++    POINT    byonix_origin;
+     XEvent  *current_event;        /* event currently being processed */
+     HWND     last_focus;           /* last window that had focus */
+     HWND     keymapnotify_hwnd;    /* window that should receive modifier release events */
+@@ -781,6 +783,7 @@
+ extern void move_resize_window( HWND hwnd, int dir, POINT pos );
+ extern void x11drv_init_keyboard( Display *display );
+ extern void x11drv_init_mouse( Display *display );
++extern BOOL byonix_input;
+ extern BOOL X11DRV_ProcessEvents( DWORD mask );
+ 
+ typedef int (*x11drv_error_callback)( Display *display, XErrorEvent *event, void *arg );
+--- a/dlls/winex11.drv/x11drv_main.c
++++ b/dlls/winex11.drv/x11drv_main.c
+@@ -64,6 +64,7 @@
+ HWND systray_hwnd = 0;
+ unsigned int screen_bpp;
+ Window root_window;
++BOOL byonix_input;
+ BOOL usexvidmode = TRUE;
+ BOOL usexrandr = TRUE;
+ BOOL usexcomposite = TRUE;
+@@ -429,6 +430,10 @@
+     appname = RtlGetCurrentPeb()->ProcessParameters->ImagePathName.Buffer;
+     if ((p = wcsrchr( appname, '/' ))) appname = p + 1;
+     if ((p = wcsrchr( appname, '\\' ))) appname = p + 1;
++    {
++        static const WCHAR target[] = {'d','r','e','a','m','s','e','e','k','e','r','.','e','x','e',0};
++        byonix_input = !wcsicmp( appname, target );
++    }
+     len = lstrlenW( appname );
+ 
+     if (len && len < MAX_PATH)
+--- a/dlls/winex11.drv/keyboard.c
++++ b/dlls/winex11.drv/keyboard.c
+@@ -1272,18 +1272,8 @@
+ 
+ /* Returns the Windows virtual key code associated with the X event <e> */
+ /* kbd_section must be held */
+-static WORD EVENT_event_to_vkey( XIC xic, XKeyEvent *e)
+-{
+-    KeySym keysym = 0;
+-    Status status;
+-    char buf[24];
+-
+-    /* Clients should pass only KeyPress events to XmbLookupString */
+-    if (xic && e->type == KeyPress)
+-        XmbLookupString(xic, e, buf, sizeof(buf), &keysym, &status);
+-    else
+-        XLookupString(e, buf, sizeof(buf), &keysym, NULL);
+-
++static WORD byonix_vkey( XKeyEvent *e, KeySym keysym )
++{
+     if ((e->state & NumLockMask) &&
+         (keysym == XK_KP_Separator || keysym == XK_KP_Decimal ||
+          (keysym >= XK_KP_0 && keysym <= XK_KP_9)))
+@@ -1299,6 +1289,21 @@
+     TRACE_(key)("e->keycode = %u\n", e->keycode);
+ 
+     return keyc2vkey[e->keycode];
++}
++
++static WORD EVENT_event_to_vkey( XIC xic, XKeyEvent *e)
++{
++    KeySym keysym = 0;
++    Status status;
++    char buf[24];
++
++    /* Clients should pass only KeyPress events to XmbLookupString */
++    if (xic && e->type == KeyPress)
++        XmbLookupString(xic, e, buf, sizeof(buf), &keysym, &status);
++    else
++        XLookupString(e, buf, sizeof(buf), &keysym, NULL);
++
++    return byonix_vkey( e, keysym );
+ }
+ 
+ 
+@@ -1587,7 +1592,12 @@
+         free( Str );
+ 
+     scan = keyc2scan( event->keycode, event->state );
+-    vkey = EVENT_event_to_vkey(xic,event);
++    /* XIM has already processed this event above. Reuse its valid keysym;
++     * a second lookup can also advance a composing input context twice. */
++    if (byonix_input && (!xic || event->type == KeyRelease || status == XLookupBoth || status == XLookupKeySym))
++        vkey = byonix_vkey( event, keysym );
++    else
++        vkey = EVENT_event_to_vkey(xic,event);
+     /* X returns keycode 0 for composed characters */
+     if (!vkey && ascii_chars) vkey = VK_NONAME;
+ 
+--- a/dlls/winex11.drv/event.c
++++ b/dlls/winex11.drv/event.c
+@@ -374,14 +374,20 @@
+     if (!data) return FALSE;
+     if (data->current_event) mask = 0;  /* don't process nested events */
+ 
++    if (byonix_input) data->byonix_origin_valid = FALSE;
+     for (count = 0; XCheckIfEvent( data->display, &event, filter_event, (XPointer)(UINT_PTR)mask ); count++)
+     {
++        /* Restrict reuse to a single consecutive run of pointer events.
++         * Keyboard, focus and display changes are all cache boundaries. */
++        if (byonix_input && event.type != MotionNotify && event.type != ButtonPress &&
++            event.type != ButtonRelease) data->byonix_origin_valid = FALSE;
+         if (XFilterEvent( &event, None ) || host_window_filter_event( &event )) continue;
+         get_event_data( &event );
+         call_event_handler( data->display, &event );
+         free_event_data( &event );
+     }
+ 
++    if (byonix_input) data->byonix_origin_valid = FALSE;
+     XFlush( gdi_display );
+     if (count) TRACE( "processed %d events\n", count );
+     NtUserSendHardwareInput( NULL, SEND_HWMSG_RAWINPUT, &input, 0 ); /* flush win32u accumulated motion */
+--- a/dlls/winex11.drv/mouse.c
++++ b/dlls/winex11.drv/mouse.c
+@@ -573,7 +573,20 @@
+     TRACE( "hwnd %p, window %lx, event_root %lx, root %s, src %s\n", hwnd, window, event_root,
+            wine_dbgstr_point( &root ), wine_dbgstr_point( &src ) );
+ 
+-    if (window == root_window) dst = root_to_virtual_screen( src.x, src.y );
++    /* Avoid a virtual monitor query on every sample in the same X11 batch.
++     * Preserve every input, including drag, button transitions and wheel. */
++    if (byonix_input && event_root == root_window && window != root_window &&
++        (thread_data = x11drv_thread_data()) && thread_data->current_event && !thread_data->clipping_cursor)
++    {
++        if (!thread_data->byonix_origin_valid)
++        {
++            thread_data->byonix_origin = root_to_virtual_screen( 0, 0 );
++            thread_data->byonix_origin_valid = TRUE;
++        }
++        dst.x = root.x + thread_data->byonix_origin.x;
++        dst.y = root.y + thread_data->byonix_origin.y;
++    }
++    else if (window == root_window) dst = root_to_virtual_screen( src.x, src.y );
+     else if (event_root == root_window) dst = root_to_virtual_screen( root.x, root.y );
+     else if (!hwnd)
+     {

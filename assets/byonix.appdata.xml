@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.quvis34.Byonix</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-or-later</project_license>
+  <name>Byonix</name>
+  <url type="homepage">https://github.com/quvis34/byonix</url>
+  <url type="bugtracker">https://github.com/quvis34/byonix/issues</url>
+  <developer id="github.com.quvis34"><name>quvis34</name></developer>
+  <summary>Game launcher</summary>
+  <summary xml:lang="ru">Игровой лаунчер</summary>
+  <description>
+    <p>Game launcher for Linux with automated runtime setup, server catalog, proxy controls and native web panels.</p>
+    <p xml:lang="ru">Игровой лаунчер для Linux с автоматической настройкой окружения, каталогом серверов, управлением прокси и нативными веб-панелями.</p>
+  </description>
+  <launchable type="desktop-id">byonix.desktop</launchable>
+  <project_group>Byonix</project_group>
+  <provides>
+    <binary>byonix</binary>
+  </provides>
+  <releases>
+    <release version="0.3.2-beta" date="2026-12-29"/>
+    <release version="0.3.1-alpha" date="2026-12-26"/>
+  </releases>
+  <content_rating type="oars-1.1"/>
+  <categories>
+    <category>Game</category>
+  </categories>
+</component>

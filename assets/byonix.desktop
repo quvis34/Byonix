@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Byonix
+Exec=byonix %u
+MimeType=x-scheme-handler/byond;
+Icon=byonix
+StartupWMClass=byonix
+Terminal=false
+Categories=Game;

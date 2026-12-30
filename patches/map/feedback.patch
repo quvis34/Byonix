@@ -1,0 +1,107 @@
+--- a/dlls/win32u/ntuser_private.h
++++ b/dlls/win32u/ntuser_private.h
+@@ -126,6 +126,9 @@
+     INPUT                         mouse_motion;           /* accumulated hardware mouse motion */
+     HWND                          mouse_hwnd;             /* hardware mouse motion target window */
+     struct hardware_msg_data     *rawinput;               /* Current rawinput message data */
++    int                           byonix_client;            /* Dream Seeker only: 0 unknown, -1 no, 1 yes */
++    BOOL                          byonix_feedback;          /* first completed paint after a button/key */
++    DWORD                         byonix_input_time;
+     UINT                          spy_indent;             /* Current spy indent */
+     BOOL                          clipping_cursor;        /* thread is currently clipping */
+     DWORD                         clipping_reset;         /* time when clipping was last reset */
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -2878,6 +2878,27 @@
+  *
+  * Process a hardware message; return TRUE if message should be passed on to the app
+  */
++static void byonix_mark_feedback( struct user_thread_info *info, UINT message )
++{
++    static const WCHAR target[] = {'d','r','e','a','m','s','e','e','k','e','r','.','e','x','e',0};
++    const WCHAR *name, *p;
++
++    if (info->byonix_client < 0) return;
++    if (message != WM_KEYDOWN && message != WM_KEYUP && message != WM_SYSKEYDOWN &&
++        message != WM_SYSKEYUP && !(message >= WM_LBUTTONDOWN && message <= WM_MOUSEHWHEEL)) return;
++    if (!info->byonix_client)
++    {
++        name = RtlGetCurrentPeb()->ProcessParameters->ImagePathName.Buffer;
++        if (!name) return;
++        if ((p = wcsrchr( name, '\\' ))) name = p + 1;
++        if ((p = wcsrchr( name, '/' ))) name = p + 1;
++        info->byonix_client = !wcsicmp( name, target ) ? 1 : -1;
++        if (info->byonix_client < 0) return;
++    }
++    info->byonix_input_time = NtGetTickCount();
++    info->byonix_feedback = TRUE;
++}
++
+ static BOOL process_hardware_message( MSG *msg, UINT hw_id, const struct hardware_msg_data *msg_data,
+                                       HWND hwnd_filter, UINT first, UINT last, BOOL remove )
+ {
+@@ -2914,6 +2935,7 @@
+         ERR( "unknown message type %x\n", msg->message );
+     set_thread_dpi_awareness_context( context );
+     if (!ret) thread_info->client_info->msg_source = prev_source;
++    else if (remove) byonix_mark_feedback( thread_info, msg->message );
+     return ret;
+ }
+ 
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -756,7 +756,7 @@
+  *
+  * Flush pending output from all window surfaces.
+  */
+-void flush_window_surfaces( BOOL idle )
++static void flush_surfaces( BOOL idle, HWND feedback )
+ {
+     static DWORD last_idle;
+     DWORD now;
+@@ -766,12 +766,25 @@
+     now = NtGetTickCount();
+     if (idle) last_idle = now;
+     /* if not idle, we only flush if there's evidence that the app never goes idle */
+-    else if ((int)(now - last_idle) < 50) goto done;
++    else if ((int)(now - last_idle) < 50)
++    {
++        if (!feedback) goto done;
++        /* Flush only the completed UI's top-level surface. Keep batching
++         * unrelated windows and preserve the original idle timestamp. */
++        LIST_FOR_EACH_ENTRY( surface, &window_surfaces, struct window_surface, entry )
++            if (surface->hwnd == feedback) window_surface_flush( surface );
++        goto done;
++    }
+ 
+     LIST_FOR_EACH_ENTRY( surface, &window_surfaces, struct window_surface, entry )
+         window_surface_flush( surface );
+ done:
+     pthread_mutex_unlock( &surfaces_lock );
++}
++
++void flush_window_surfaces( BOOL idle )
++{
++    flush_surfaces( idle, 0 );
+ }
+ 
+ /***********************************************************************
+@@ -1758,8 +1771,17 @@
+  */
+ BOOL WINAPI NtUserEndPaint( HWND hwnd, const PAINTSTRUCT *ps )
+ {
++    struct user_thread_info *info = get_user_thread_info();
++    HWND feedback = 0;
++
+     NtUserShowCaret( hwnd );
+-    flush_window_surfaces( FALSE );
++    if (info->byonix_feedback && ps && !IsRectEmpty( &ps->rcPaint ))
++    {
++        info->byonix_feedback = FALSE;
++        if (NtGetTickCount() - info->byonix_input_time < 40)
++            feedback = NtUserGetAncestor( hwnd, GA_ROOT );
++    }
++    flush_surfaces( FALSE, feedback );
+     if (!ps) return FALSE;
+     release_dc( hwnd, ps->hdc, TRUE );
+     return TRUE;

@@ -1,0 +1,32 @@
+# Byonix · Components, sources and licenses
+
+The Byonix source code is distributed under the GNU Affero General Public License version 3 or later (`AGPL-3.0-or-later`). See [LICENSE](../LICENSE) and [AGPL-3.0 text](https://www.gnu.org/licenses/agpl-3.0.txt).
+
+Byonix is derived from the [Pivo 2.6](https://github.com/sanek31/Pivo) launcher, which is licensed under GNU GPL version 3 only (`GPL-3.0-only`). The original Pivo copyright and GPL-3.0-only terms are preserved in [GPL-3.0.txt](GPL-3.0.txt). The AGPLv3 and GPLv3 compatibility provision permits combining the two works; the Pivo-derived parts remain available under GPL-3.0-only, and Byonix's own code is available under AGPL-3.0-or-later. All corresponding source files and build scripts are in this repository and in the source archive attached to each release.
+
+## Bundled and runtime components
+
+| Component | Origin and license | Source, modifications and notices |
+| --- | --- | --- |
+| Byonix | Byonix contributors; `AGPL-3.0-or-later`. Derived from [Pivo 2.6](https://github.com/sanek31/Pivo), `GPL-3.0-only`. | This repository: `src/`, `runtime/`, `patches/`, `assets/`, `tests/`. Changes from Pivo include native Chromium panels, adaptive launcher UI, BYOND provisioning, local server and service integration (systemd, runit, OpenRC), proxy controls, AppImage bootstrap and portable install paths. |
+| Wine 11.23 (patched build) | [Wine project](https://www.winehq.org/), `LGPL-2.1-or-later`. | [Wine-LICENSE](Wine-LICENSE), [COPYING.LIB](COPYING.LIB), [AUTHORS](AUTHORS). The complete source bundle can include the original Wine archive, signature and key in `vendor/wine/` when packaged with `--wine vendor/wine`; upstream Wine sources are published at <https://www.winehq.org/>. Patches in [patches/wine](../patches/wine) and [patches/map](../patches/map) cover visibility, DPI, monitors, map rendering, cache and input. Build script: [build-wine.sh](../runtime/build-wine.sh). |
+| DXVK 3.1.1 and patched Vulkan driver | [DXVK](https://github.com/doitsujin/dxvk/tree/b1a1c99ab52b687cf950d62c88bc2fa316b41663), zlib/libpng license. | [DXVK-LICENSE](DXVK-LICENSE). Patched build with diagnostics, map and draw optimizations; [dxvk-byonix.patch](../patches/dxvk-byonix.patch), [build-dxvk.sh](../runtime/build-dxvk.sh). |
+| DXBC-SPIRV | MIT license. | [DXBC-SPIRV-LICENSE](DXBC-SPIRV-LICENSE). Included by DXVK via its pinned submodule. |
+| PyQt6 6.12.1 and PyQt6-sip 13.13.2 | [Riverbank Computing](https://www.riverbankcomputing.com/software/pyqt/), `GPL-3.0-only` or commercial license. | [PyQt6-LICENSE.txt](PyQt6-LICENSE.txt), [PyQt6-sip-LICENSE.txt](PyQt6-sip-LICENSE.txt). PyQt6 is used under GPLv3; the combined work is distributed consistently with the GPLv3/AGPLv3 compatibility provision. Source: <https://pypi.org/project/PyQt6/> and <https://pypi.org/project/PyQt6-sip/>. |
+| Qt 6.12.1: QtCore, QtGui, QtWidgets, QtNetwork, QtQuick, QtQml, QtOpenGL, QtWebChannel, QtPositioning, QtPrintSupport, QtDBus, QtSvg, QtWebEngineCore, QtWebEngineWidgets, QtWebEngineProcess, plugins and QML modules | [Qt project](https://www.qt.io/), primarily `LGPL-3.0-only`/`LGPL-3.0-or-later`; QtWebEngine includes Chromium and other third-party components under their respective licenses. | [Qt-LICENSE.txt](Qt-LICENSE.txt), [LGPL-3.0.txt](LGPL-3.0.txt), [GPL-3.0.txt](GPL-3.0.txt). The AppImage bundles the Qt 6.12.1 libraries from the PyQt6 6.12.1 wheels. Source: <https://code.qt.io/cgit/qt/>. The bundled shared libraries can be replaced by unpacking/repacking the AppImage or rebuilding with [build_appimage.py](../runtime/build_appimage.py). |
+| Python 3.12.3 runtime and standard library | Python Software Foundation and contributors; PSF License Agreement and bundled third-party notices. | [Python-LICENSE.txt](Python-LICENSE.txt). Source: <https://www.python.org/downloads/release/python-3123/>; Ubuntu package sources: <https://launchpad.net/ubuntu/+source/python3.12>. The AppImage bundles the interpreter and standard library; `site-packages` contains only PyQt6 and PyQt6-sip. |
+| Noto Sans fonts (launcher UI only) | Google / Adobe, `SIL Open Font License 1.1`. | `assets/fonts/NotoSans-*`; see `assets/fonts/NotoSans-LICENSE.txt`. Game fonts are not bundled, replaced or installed by Byonix. |
+| BYOND, Microsoft Visual C++ runtime, WebView2, sing-box, servers and game profiles | Not bundled in the Byonix source/release archive or AppImage. | Downloaded separately on demand by the user. BYOND is © BYOND Software; the Visual C++ redistributable is governed by Microsoft's license; WebView2 is governed by Microsoft's terms; sing-box is licensed under GPL-3.0-or-later (<https://github.com/SagerNet/sing-box>) and is not modified or redistributed by the project. |
+
+## AppImage runtime libraries (Ubuntu 24.04 build)
+
+The AppImage includes the dynamic libraries required by bundled Python, PyQt6, Qt 6.12.1 and the native `ByonixChromium` executable, except glibc itself (the AppImage requires glibc 2.38 or newer). These libraries come from Python, PyQt6, Qt and Ubuntu 24.04 packages and retain their upstream licenses, notices and source availability. Major groups include:
+
+- Qt 6 and Qt WebEngine, QtQuick/QML, QtSvg and QtDBus - LGPL-3.0 / GPL-3.0; see links above.
+- Chromium/QtWebEngine runtime data (`qtwebengine_resources*.pak`, locales) and ICU - BSD-style/Unicode licenses; sources via Ubuntu `qt6-webengine` and `icu`.
+- FFmpeg, libavcodec, libavformat, libavutil and codec libraries - LGPL-2.1-or-later / GPL-2.0-or-later where enabled; Ubuntu source packages `ffmpeg` and codec packages.
+- X11, XCB, XKB, EGL/GLX/OpenGL loaders, fontconfig/freetype/harfbuzz, NSS/NSPR, OpenSSL, GLib/GIO, D-Bus, libpng/libjpeg/libwebp/librsvg and similar system libraries - their respective MIT/BSD/Apache-2.0/LGPL/GPL licenses; Ubuntu source packages with matching names.
+
+To reproduce an AppImage from source, use [build_appimage.py](../runtime/build_appimage.py) in a compatible Ubuntu 24.04 environment (or another target with glibc 2.38+). It records the bundled dependency files during construction, and the source archive accompanies every release. If you redistribute a modified AppImage, keep these notices, make the corresponding source available, and preserve the license files under `licenses/`.
+
+BYOND, Microsoft components, WebView2, sing-box, game servers and player profiles are not bundled. Byonix is an independent project and is not affiliated with BYOND Software, Microsoft, the Wine project, Riverbank Computing or the Qt Company.

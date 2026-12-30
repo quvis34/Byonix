@@ -1,0 +1,231 @@
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -784,6 +784,7 @@
+ extern void x11drv_init_keyboard( Display *display );
+ extern void x11drv_init_mouse( Display *display );
+ extern BOOL byonix_input;
++extern BOOL byonix_panels;
+ extern BOOL X11DRV_ProcessEvents( DWORD mask );
+ 
+ typedef int (*x11drv_error_callback)( Display *display, XErrorEvent *event, void *arg );
+--- a/dlls/winex11.drv/x11drv_main.c
++++ b/dlls/winex11.drv/x11drv_main.c
+@@ -65,6 +65,7 @@
+ unsigned int screen_bpp;
+ Window root_window;
+ BOOL byonix_input;
++BOOL byonix_panels;
+ BOOL usexvidmode = TRUE;
+ BOOL usexrandr = TRUE;
+ BOOL usexcomposite = TRUE;
+@@ -432,7 +433,10 @@
+     if ((p = wcsrchr( appname, '\\' ))) appname = p + 1;
+     {
+         static const WCHAR target[] = {'d','r','e','a','m','s','e','e','k','e','r','.','e','x','e',0};
++        const char *panels = getenv( "BYONIX_X11_PANELS" );
+         byonix_input = !wcsicmp( appname, target );
++        byonix_panels = byonix_input && panels && !strcmp( panels, "1" );
++        if (byonix_panels) fprintf( stderr, "Byonix X11: protecting native panels\n" );
+     }
+     len = lstrlenW( appname );
+ 
+--- a/dlls/winex11.drv/init.c
++++ b/dlls/winex11.drv/init.c
+@@ -411,7 +411,10 @@
+         if (!valid) return FALSE;
+         if (surface->byonix_gc) XFreeGC( gdi_display, surface->byonix_gc );
+         values.graphics_exposures = False;
+-        values.subwindow_mode = IncludeInferiors;
++        /* Linux Chromium panels are X11 children, outside the Win32
++         * visible region. Let the server subtract their current shapes
++         * at copy time, preserving unmasked map previews. */
++        values.subwindow_mode = byonix_panels ? ClipByChildren : IncludeInferiors;
+         surface->byonix_gc = XCreateGC( gdi_display, dst, GCGraphicsExposures | GCSubwindowMode, &values );
+         if (!surface->byonix_gc) return FALSE;
+         surface->byonix_target = dst;
+@@ -437,6 +440,8 @@
+     surface->byonix_start = ms;
+ }
+ 
++extern void byonix_frame_feedback(void);
++
+ static void X11DRV_client_surface_present( struct client_surface *client, HDC hdc )
+ {
+     struct x11drv_client_surface *surface = impl_from_client_surface( client );
+@@ -445,6 +450,7 @@
+     Drawable window;
+     HRGN region;
+ 
++    BOOL byonix_large = FALSE;
+     if (!hdc) return;
+     window = X11DRV_get_whole_window( toplevel );
+ 
+@@ -459,24 +465,28 @@
+     if (surface->byonix_map && hwnd != toplevel && rect_src.right - rect_src.left >= 320 &&
+         rect_src.bottom - rect_src.top >= 240)
+     {
++        unsigned int hidden=surface->byonix_hidden;
+         BOOL copied = byonix_copy_map( surface, window, region, &rect_src, &rect_dst );
++        byonix_large = hidden==surface->byonix_hidden && rect_dst.right - rect_dst.left >= 480 && rect_dst.bottom - rect_dst.top >= 320;
+         if (!copied) surface->byonix_other++;
+         byonix_sample( surface, &rect_dst );
+         if (copied)
+         {
+             NtGdiDeleteObjectApp( region );
+             XFlush( gdi_display );
++            if (byonix_large) byonix_frame_feedback();
+             return;
+         }
+     }
+ 
+     if (get_dc_drawable( surface->hdc_dst, &rect ) != window || !EqualRect( &rect, &rect_dst ))
+-        set_dc_drawable( surface->hdc_dst, window, &rect_dst, IncludeInferiors );
++        set_dc_drawable( surface->hdc_dst, window, &rect_dst, byonix_panels ? ClipByChildren : IncludeInferiors );
+     NtGdiExtSelectClipRgn( surface->hdc_dst, region, RGN_COPY );
+ 
+     NtGdiStretchBlt( surface->hdc_dst, 0, 0, rect_dst.right - rect_dst.left, rect_dst.bottom - rect_dst.top,
+                      surface->hdc_src, 0, 0, rect_src.right - rect_src.left, rect_src.bottom - rect_src.top, SRCCOPY, 0 );
+     XFlush( gdi_display );
++    if (byonix_large) byonix_frame_feedback();
+ 
+     if (region) NtGdiDeleteObjectApp( region );
+ }
+--- a/dlls/winex11.drv/bitblt.c
++++ b/dlls/winex11.drv/bitblt.c
+@@ -2369,7 +2369,7 @@
+         surface->byteswap = byteswap;
+         surface->window = window;
+         surface->gc = XCreateGC( gdi_display, window, 0, NULL );
+-        XSetSubwindowMode( gdi_display, surface->gc, IncludeInferiors );
++        XSetSubwindowMode( gdi_display, surface->gc, byonix_panels ? ClipByChildren : IncludeInferiors );
+     }
+ 
+     return window_surface;
+--- a/dlls/winex11.drv/xrender.c
++++ b/dlls/winex11.drv/xrender.c
+@@ -486,7 +486,7 @@
+     {
+         XRenderPictureAttributes pa;
+ 
+-        pa.subwindow_mode = IncludeInferiors;
++        pa.subwindow_mode = byonix_panels ? ClipByChildren : IncludeInferiors;
+         dev->pict = pXRenderCreatePicture( gdi_display, dev->x11dev->drawable,
+                                            dev->pict_format, CPSubwindowMode, &pa );
+         TRACE( "Allocing pict=%lx dc=%p drawable=%08lx\n",
+--- a/dlls/winex11.drv/event.c
++++ b/dlls/winex11.drv/event.c
+@@ -26,6 +26,9 @@
+ #include "config.h"
+ 
+ #include <poll.h>
++#include <stdio.h>
++#include <time.h>
++#include <pthread.h>
+ #include <X11/Xatom.h>
+ #include <X11/keysym.h>
+ #include <X11/Xlib.h>
+@@ -324,6 +327,85 @@
+ /***********************************************************************
+  *           call_event_handler
+  */
++/* Byonix. No key codes, text, coordinates or per-event logs.
++ * Track the oldest transition of each class waiting for a visible map.
++ * A subsequent map submission does not prove a server action completed. */
++static unsigned long long byonix_pending[4];
++static unsigned int byonix_merged;
++
++static unsigned long long byonix_now_us(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return ts.tv_sec * 1000000ull + ts.tv_nsec / 1000;
++}
++
++static void byonix_transition(const XEvent *event)
++{
++    unsigned long long now = byonix_now_us(), old;
++    unsigned int kind = event->type - KeyPress;
++    old = __atomic_load_n(&byonix_pending[kind], __ATOMIC_RELAXED);
++    if (!old || now - old > 250000)
++        __atomic_compare_exchange_n(&byonix_pending[kind], &old, now, 0,
++                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED);
++}
++
++void byonix_frame_feedback(void)
++{
++    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++    static unsigned long long start, total[4];
++    static unsigned int count[4], peak[4];
++    unsigned long long now, stamp;
++    unsigned int i, delay, merged;
++    if (!byonix_input) return;
++    if (pthread_mutex_trylock(&lock)) return;
++    now = byonix_now_us();
++    if (!start) start = now;
++    for (i=0;i<4;i++) {
++        if (!__atomic_load_n(&byonix_pending[i], __ATOMIC_RELAXED)) continue;
++        stamp = __atomic_exchange_n(&byonix_pending[i], 0, __ATOMIC_RELAXED);
++        if (!stamp || now < stamp || now-stamp>250000) continue;
++        delay = now-stamp;
++        count[i]++;
++        total[i]+=delay;
++        if (peak[i]<delay) peak[i]=delay;
++    }
++    if (now-start>=2000000) {
++        merged = __atomic_exchange_n(&byonix_merged,0,__ATOMIC_RELAXED);
++        if (count[0] || count[1] || count[2] || count[3] || merged)
++            fprintf(stderr,"Byonix input ts=%lld ms=%llu down=%u/%llu/%u up=%u/%llu/%u click=%u/%llu/%u release=%u/%llu/%u merged=%u\n",
++                    (long long)time(NULL),(now-start)/1000,count[0],total[0],peak[0],count[1],total[1],peak[1],
++                    count[2],total[2],peak[2],count[3],total[3],peak[3],merged);
++        memset(count,0,sizeof(count));
++        memset(total,0,sizeof(total));
++        memset(peak,0,sizeof(peak));
++        start=now;
++    }
++    pthread_mutex_unlock(&lock);
++}
++
++/* Only collapse adjacent hover samples in the SAME X server millisecond.
++ * Never cross a button/key, window, drag, scroll, modifier or focus boundary. */
++static void byonix_hover(Display *display, XEvent *event)
++{
++    XEvent next;
++    unsigned int n=0;
++    if (event->xmotion.state || event->xmotion.send_event || event->xmotion.is_hint!=NotifyNormal ||
++        !event->xmotion.same_screen || XEventsQueued(display,QueuedAlready)<4) return;
++    XLockDisplay(display);
++    while (n<32 && XEventsQueued(display,QueuedAlready)) {
++        XPeekEvent(display,&next);
++        if (next.type!=MotionNotify || next.xmotion.time!=event->xmotion.time ||
++            next.xmotion.window!=event->xmotion.window || next.xmotion.root!=event->xmotion.root ||
++            next.xmotion.subwindow!=event->xmotion.subwindow || next.xmotion.state ||
++            !next.xmotion.same_screen || next.xmotion.is_hint!=NotifyNormal || next.xmotion.send_event) break;
++        XNextEvent(display,event);
++        n++;
++    }
++    XUnlockDisplay(display);
++    if(n) __atomic_add_fetch(&byonix_merged,n,__ATOMIC_RELAXED);
++}
++
+ static inline BOOL call_event_handler( Display *display, XEvent *event )
+ {
+     HWND hwnd;
+@@ -349,6 +431,9 @@
+     thread_data = x11drv_thread_data();
+     prev = thread_data->current_event;
+     thread_data->current_event = event;
++    if (byonix_input && hwnd && event->xany.window!=root_window &&
++        event->type>=KeyPress && event->type<=ButtonRelease)
++        byonix_transition(event);
+     ret = handlers[event->type]( hwnd, event );
+     thread_data->current_event = prev;
+     return ret;
+@@ -377,6 +462,8 @@
+     if (byonix_input) data->byonix_origin_valid = FALSE;
+     for (count = 0; XCheckIfEvent( data->display, &event, filter_event, (XPointer)(UINT_PTR)mask ); count++)
+     {
++        if (byonix_input && event.type==MotionNotify && (mask & QS_ALLINPUT)==QS_ALLINPUT)
++            byonix_hover(data->display,&event);
+         /* Restrict reuse to a single consecutive run of pointer events.
+          * Keyboard, focus and display changes are all cache boundaries. */
+         if (byonix_input && event.type != MotionNotify && event.type != ButtonPress &&

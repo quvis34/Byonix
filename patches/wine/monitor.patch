@@ -1,0 +1,11 @@
+--- a/server/window.c
++++ b/server/window.c
+@@ -349,6 +349,8 @@
+     height_to = monitor->virt.bottom - monitor->virt.top;
+     width_from = monitor->raw.right - monitor->raw.left;
+     height_from = monitor->raw.bottom - monitor->raw.top;
++    /* Keep input coordinates unchanged until the output has a valid mode. */
++    if (width_from <= 0 || height_from <= 0 || width_to <= 0 || height_to <= 0) return;
+ 
+     *x = *x * 2 - (monitor->raw.left * 2 + width_from);
+     *x = (*x * width_to * 2 + width_from) / (width_from * 2);
