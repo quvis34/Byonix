@@ -1890,44 +1890,31 @@ class Window(QWidget):
 
     def offer_manual_install(self, detail):
         dialog = QDialog(self)
-        dialog.setWindowTitle('Компоненты не установились')
+        dialog.setWindowTitle(i18n.tr('Компоненты не установились'))
         dialog.setModal(True)
         dialog.setMinimumWidth(340)
-        dialog.setMaximumWidth(460)
+        dialog.setMaximumWidth(420)
         v = box(dialog, gap=7, pad=(12, 10, 12, 10))
         missing = provision.missing(self.conf)
-        blocks = []
-        link_label = i18n.text('link', 'ссылка')
+        lines = []
         for item in provision.manual_info(missing, self.conf):
-            parts = []
+            links = []
             for entry in item['files']:
-                text = f"<b>{html.escape(entry['filename'])}</b>"
-                if entry.get('sha256'):
-                    text += f"<br>SHA-256: <code>{entry['sha256']}</code>"
+                filename = html.escape(entry['filename'])
                 if entry.get('url'):
-                    text += f'<br><a href="{html.escape(entry["url"])}">{html.escape(link_label)}</a>'
-                parts.append(text)
-            folder = str(e.DATA / 'downloads')
-            path = f"{folder}/{item['files'][0]['filename']}"
-            parts.append(i18n.text('Where to put it: <code>{path}</code>',
-                                   'Куда положить: <code>{path}</code>', path=html.escape(path)))
-            if len(item['files']) > 1:
-                names = ', '.join(html.escape(entry['filename']) for entry in item['files'])
-                parts.append(i18n.text('Files: <code>{names}</code>',
-                                       'Файлы: <code>{names}</code>', names=names))
-            blocks.append(f"<b>{html.escape(item['name'])}</b><br>" + '<br>'.join(parts))
-        manual = '<br><br>'.join(blocks)
-        message = label(i18n.text(
-            'Could not install components automatically.<br><br>{detail}<br><br>'
-            'Download the missing files manually:<br>{manual}<br><br>'
-            'Place them in the download folder or select a downloaded installer with the button below.',
-            'Не удалось автоматически установить компоненты.<br><br>{detail}<br><br>'
-            'Скачай недостающие файлы вручную:<br>{manual}<br><br>'
-            'Положи их в папку загрузок или выбери скачанный установщик кнопкой ниже.',
-            detail=html.escape(detail[:500]), manual=manual or i18n.tr('компоненты BYOND')), 'dialogText', True)
+                    filename = f'<a href="{html.escape(entry["url"])}">{filename}</a>'
+                links.append(filename)
+            lines.append(f"{html.escape(item['name'])}: {', '.join(links)}")
+        text = i18n.tr('Не удалось установить компоненты.')
+        if lines:
+            text += '<br>' + '<br>'.join(lines)
+        message = label(text, 'dialogText', True)
         message.setTextFormat(Qt.TextFormat.RichText)
         message.setOpenExternalLinks(True)
         v.addWidget(message)
+        if detail:
+            v.addWidget(label(i18n.tr(detail[:240]), 'hint', True))
+        v.addWidget(label(i18n.tr('Положи файлы в папку загрузок или выбери установщик вручную.'), 'hint', True))
         row = box(h=True, gap=6)
         retry = button('Повторить')
         choose = button('Выбрать файл…')
@@ -1956,6 +1943,32 @@ class Window(QWidget):
             self.choose_component_file()
         elif choice[0] == 'folder':
             self.open_downloads()
+
+    def offer_prepare(self, missing):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(i18n.tr('Подготовка компонентов'))
+        dialog.setModal(True)
+        dialog.setMinimumWidth(320)
+        dialog.setMaximumWidth(400)
+        v = box(dialog, gap=7, pad=(12, 10, 12, 10))
+        items = ', '.join(i18n.tr(name) for name in missing)
+        v.addWidget(label(i18n.text('Missing: {items}', 'Не хватает: {items}', items=items),
+                          'dialogText', True))
+        v.addWidget(label(i18n.tr('Скачать и установить всё автоматически?'), 'hint', True))
+        row = box(h=True, gap=6)
+        row.addStretch()
+        later = button('Позже', 'bar')
+        prepare = button('Подготовить всё', 'barprimary')
+        later.setFixedHeight(34)
+        prepare.setFixedHeight(34)
+        prepare.setDefault(True)
+        later.clicked.connect(dialog.reject)
+        prepare.clicked.connect(dialog.accept)
+        row.addWidget(later)
+        row.addWidget(prepare)
+        v.addLayout(row)
+        dialog.adjustSize()
+        return dialog.exec() == QDialog.DialogCode.Accepted
 
     def save_prefix_path(self):
         if not hasattr(self, 'prefix_path'):

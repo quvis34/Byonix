@@ -97,6 +97,7 @@ assert not e.LOCAL_UNIT
         (base/'wineserver').write_bytes(b'server')
         (runtime/'lib/wine/x86_64-unix/ntdll.so').write_bytes(b'ntdll')
         (runtime/'lib/wine/x86_64-unix/win32u.so').write_bytes(b'win32u')
+        (runtime/'libbyonix-nosync.so').write_bytes(b'nosync')
         hashes={
             b'server':'63699aec0912dcd32f2c35bb4e1f1ea23a64c1c203194f6a199411c85e28c8a8',
             b'ntdll':'ed1bd57e061ed8fe524dcf40d0ac2c3818a58626622f968fe890a2abab7e0a87',
@@ -115,6 +116,9 @@ assert not e.LOCAL_UNIT
             self.assertFalse(e.runtime_ok())
             hashes[b'MZpanels']=e.PANELS_SHA256
             self.assertTrue(e.runtime_ok())
+            (runtime/'libbyonix-nosync.so').unlink()
+            self.assertFalse(e.runtime_ok())
+            (runtime/'libbyonix-nosync.so').write_bytes(b'nosync')
             hashes[b'MZpanels']='0'*64
             self.assertFalse(e.runtime_ok())
 
@@ -282,6 +286,7 @@ assert not e.LOCAL_UNIT
         self.assertEqual((dest/'main.py').read_text(),'src/main.py')
         self.assertEqual((dest/'online/client.py').read_text(),'src/online/client.py')
         self.assertTrue((dest/'native/ByonixChromium').is_file())
+        self.assertTrue((dest/'runtime/d3d9.dll').is_file())
         self.assertTrue((dest/'assets/tick.svg').is_file())
         self.assertTrue((dest/'licenses/Wine-LICENSE').is_file())
         self.assertFalse(any(p.suffix in ('.patch','.cpp','.c') for p in dest.rglob('*')))

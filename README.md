@@ -73,6 +73,7 @@ Byonix - лаунчер BYOND для GNU/Linux с огромным количе�
 - Linux x86_64, glibc 2.38+, X11/XWayland, user namespaces
 - Python 3.11+ с PyQt6 (QtWidgets, QtNetwork, QtWebEngine)
 - `bash`, `curl`, `7z`, `cabextract`, `ldd`, `mount`, `setpriv`, `unshare`, `iproute2`
+- Firefox или Python-модуль `curl_cffi` - для резервной загрузки, если `curl` блокируется сетью
 - SOCKS5: `socat`, `/dev/net/tun`, `sing-box`; опционально: `wmctrl`, `xrandr`, `xdotool`, `zenity`, `notify-send`
 
 ### Установка
@@ -99,11 +100,11 @@ chmod +x Byonix-*.AppImage
 ### Использование
 
 1. Запустить Byonix
-2. Установить недостающие компоненты (по запросу)
+2. Дождаться автоматической установки недостающих компонентов
 3. Войти в учётную запись BYOND (необязательно)
 4. Наслаждаться
 
-При первом запуске Byonix проверит недостающие компоненты. Если загрузка не удалась, можно вручную положить нужный файл в папку загрузок лаунчера и повторить попытку.
+При первом запуске Byonix сам проверяет и устанавливает недостающие компоненты. Если загрузка не удалась, можно вручную положить нужный файл в папку загрузок лаунчера и повторить попытку.
 
 Примечание: настройки, профили и установленные файлы игры сохраняются между обновлениями.
 
@@ -128,6 +129,7 @@ Includes a server catalog with search, ping, favorites, player lists and more. S
 - Linux x86_64, glibc 2.38+, X11/XWayland, user namespaces
 - Python 3.11+ with PyQt6 (QtWidgets, QtNetwork, QtWebEngine)
 - `bash`, `curl`, `7z`, `cabextract`, `ldd`, `mount`, `setpriv`, `unshare`, `iproute2`
+- Firefox or the Python `curl_cffi` module - for fallback downloads when `curl` is throttled by the network
 - SOCKS5: `socat`, `/dev/net/tun`, `sing-box`; optional: `wmctrl`, `xrandr`, `xdotool`, `zenity`, `notify-send`
 
 ### Installation
@@ -154,11 +156,11 @@ chmod +x Byonix-*.AppImage
 ### Usage
 
 1. Launch Byonix
-2. Install missing components when prompted (if required)
+2. Wait for missing components to install automatically
 3. Sign in to your BYOND account (optional)
 4. Enjoy
 
-On first launch, Byonix checks for missing components. If a download fails, you can place the required file into the launcher's downloads folder manually and retry.
+On first launch, Byonix checks and installs missing components automatically. If a download fails, you can place the required file into the launcher's downloads folder manually and retry.
 
 Note: settings, profiles and installed game files are preserved between updates.
 

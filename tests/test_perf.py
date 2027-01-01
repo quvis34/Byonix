@@ -13,9 +13,12 @@ class TestPerf(unittest.TestCase):
                     self.assertNotIn('DXVK_FRAME_RATE',env)
                     self.assertNotIn('https_proxy',env)
                     self.assertEqual(env['DXVK_CONFIG'],f'dxvk.hud = fps; d3d9.maxFrameRate = {f or -1}; d3d9.maxFrameLatency = 1')
+            env=e.env_for(1,dict(e.DEFAULT,renderer='DXVK'))
+            self.assertIn('d3d9=n,b',env['WINEDLLOVERRIDES'])
             env=e.env_for(1,dict(e.DEFAULT,renderer='WineD3D'))
             self.assertEqual(env['DXVK_CONFIG'],'dxvk.hud = fps;')
             self.assertIn('d3d9=b',env['WINEDLLOVERRIDES'])
+            self.assertNotIn('d3d9=n,b',env['WINEDLLOVERRIDES'])
     def test_limits(self):
         for guard in (True,False):
             with patch.object(e,'load',return_value=dict(e.DEFAULT,guard=guard)):

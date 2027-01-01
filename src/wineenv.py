@@ -2,6 +2,7 @@
 import json, hashlib, mmap, os, re, shutil, struct, subprocess as sp, tempfile
 from pathlib import Path
 from urllib.parse import quote
+import browser_download
 import i18n
 
 DEFAULT_BYOND='516.1694'
@@ -18,6 +19,7 @@ BROWSER_HEADERS=(
     '-H','Accept-Language: en-US,en;q=0.9',
 )
 BYOND_RE=re.compile(r'^\d{3,4}\.\d{4,6}$')
+D3D9_PAYLOAD_SHA256='265888c31ca78dffa290c39cb7e50bfb02762590e41927906e46fb32f01497fa'
 WEB_ENGINES=('auto','ie','chromium')
 EGL_MODES=('auto','on','off')
 CHROMIUM_MAJOR=516
@@ -639,6 +641,52 @@ def _support_libs(profile,mode):
     return copied
 
 
+def d3d9_payload_path():
+    import engine as e
+    for path in (e.BASE/'runtime/d3d9.dll',e.BASE/'runtime/payload/d3d9.dll',
+                 e.BASE.parent/'runtime/payload/d3d9.dll'):
+        try:
+            if (path.is_file() and path.resolve()==path
+                    and path.stat().st_size<32*1024**2
+                    and _digest(path)==D3D9_PAYLOAD_SHA256):
+                return path
+        except OSError:continue
+    return None
+
+
+def _d3d9_target(profile):
+    return profile/'drive_c/windows/syswow64/d3d9.dll'
+
+
+def d3d9_ready(mode=None,profile=None):
+    import engine as e
+    root=Path(profile) if profile is not None else e.profile(mode)
+    target=_d3d9_target(root)
+    try:
+        return (target.resolve()==target and target.is_file()
+                and target.stat().st_size<32*1024**2
+                and _digest(target)==D3D9_PAYLOAD_SHA256)
+    except OSError:return False
+
+
+def install_payload_d3d9(mode=None,profile=None):
+    import engine as e
+    root=Path(profile) if profile is not None else e.profile(mode)
+    target=_d3d9_target(root)
+    if d3d9_ready(profile=root):return False
+    source=d3d9_payload_path()
+    if not source:raise RuntimeError('В комплекте Byonix нет d3d9.dll DXVK.')
+    target.parent.mkdir(parents=True,exist_ok=True)
+    tmp=target.with_name('.'+target.name+'.tmp')
+    try:
+        shutil.copyfile(source,tmp)
+        tmp.chmod(0o644)
+        if target.exists() or target.is_symlink():target.unlink()
+        os.replace(tmp,target)
+    finally:tmp.unlink(missing_ok=True)
+    return True
+
+
 LEGACY_FONT_FILES={
     'Grand9K_Pixel.ttf':'8f15b768b5558a1a2c225e9c832ea39736e188f81c5ffd46201b8bfb79ef2092',
     'SpessFont.ttf':'cddb5986b3c18c44d854c0a7dd27e096c503a1945f176e6ed9df4a9d0113a56a',
@@ -781,6 +829,7 @@ def ensure_components(conf=None,mode=None):
             'account':has_account(mode)}
     result['gecko']=ensure_gecko(mode)
     result['libraries']=_support_libs(profile,mode)
+    if install_payload_d3d9(mode):result['libraries'].append('d3d9.dll')
     if not e.webview(mode):
         for candidate in sorted(e.DATA.glob('byond/prefix-*')):
             if candidate==profile:continue
@@ -869,8 +918,13 @@ def _copy_webview(source,target):
             return True
     return False
 
+def _stop_wineserver(server,env):
+    try:sp.run([str(server),'-k'],env=env,stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL,timeout=8)
+    except (OSError,sp.SubprocessError):pass
+
 def prepare_prefix(conf=None):
     import engine as e
+    import signal
     conf=dict(conf or e.load())
     if e.running(1,True):raise RuntimeError('Сначала полностью закрой BYOND.')
     target=e.profile()
@@ -880,10 +934,20 @@ def prepare_prefix(conf=None):
     created=not e.check_reg(target)
     if created:
         try:
-            sp.run([str(bins['wine']),'wineboot.exe','-i'],env=env,cwd=target,stdin=sp.DEVNULL,
-                   stdout=sp.DEVNULL,stderr=sp.PIPE,text=True,timeout=120,check=True)
+            proc=sp.Popen([str(bins['wine']),'wineboot.exe','-i'],env=env,cwd=target,
+                          stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.PIPE,text=True,start_new_session=True)
+            try:
+                _,stderr=proc.communicate(timeout=120)
+            except sp.TimeoutExpired:
+                try:os.killpg(proc.pid,signal.SIGKILL)
+                except OSError:pass
+                proc.communicate()
+                raise
+            if proc.returncode:
+                raise sp.CalledProcessError(proc.returncode,proc.args,output='',stderr=stderr)
             sp.run([str(bins['server']),'-w'],env=env,stdin=sp.DEVNULL,timeout=20)
         except (OSError,sp.SubprocessError) as exc:
+            _stop_wineserver(bins['server'],env)
             raise RuntimeError('Wine не смог создать префикс.') from exc
         if not e.check_reg(target):raise RuntimeError('Wine не создал реестр профиля.')
     app=target/'drive_c/Program Files (x86)/BYOND'
@@ -899,6 +963,8 @@ def prepare_prefix(conf=None):
         if webview_supported(conf.get('byond_version',DEFAULT_BYOND)) and not (app/'bin/WebView2Loader.dll').is_file() and loader:
             shutil.copy2(loader,app/'bin/WebView2Loader.dll')
         copied_byond=True
+    _support_libs(target,1)
+    install_payload_d3d9(profile=target)
     return dict(path=str(target),created=created,byond=copied_byond,webview=e.webview())
 
 def byond_update(conf=None):
@@ -1107,15 +1173,20 @@ def install_byond(version,cache=None):
         archive=cache_dir/f'{version}_byond.exe'
         curl=shutil.which('curl')
         if not curl:raise RuntimeError('Для загрузки BYOND нужен curl.')
-        args=[curl,'-q','--fail','--silent','--show-error','--location','--proto','=https',
+        args=[curl,'-q','--fail','--silent','--show-error','--location','--http1.1','--proto','=https',
               '--proto-redir','=https','--max-filesize','120000000','--connect-timeout','12',
-              '--max-time','300',*BROWSER_HEADERS,*_download_args(),build['url']]
+              '--max-time','300','--speed-limit','256','--speed-time','15',
+              *BROWSER_HEADERS,*_download_args(),build['url']]
         with tempfile.NamedTemporaryFile(dir=cache_dir,delete=False) as tmp:
             tmp_path=Path(tmp.name)
         try:
             download=sp.run([*args,'-o',str(tmp_path)],timeout=320)
             if download.returncode or not tmp_path.is_file():
-                raise RuntimeError(f'Не удалось скачать BYOND {version}. Проверь сеть или прокси.')
+                try:
+                    browser_download.download(build['url'],tmp_path,timeout=300,
+                                              size=build.get('size'))
+                except Exception:
+                    raise RuntimeError(f'Не удалось скачать BYOND {version}. Проверь сеть или прокси.')
             if build['sha256'] and _digest(tmp_path)!=build['sha256']:
                 raise RuntimeError('Контрольная сумма BYOND не совпала.')
             if not _valid_byond_file(tmp_path,build):

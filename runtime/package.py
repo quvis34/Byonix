@@ -11,17 +11,17 @@ def tree_files(*, include_binaries):
     names=set(s.APP_FILES)
     names.update(('install.sh','assets/byonix.desktop','docs/BUILDING.md',
                   'runtime/setup_byonix.py','runtime/package.py','runtime/build-wine.sh',
-                  'runtime/build-dxvk.sh','runtime/build_appimage.py','runtime/build_appimage.sh',
+                  'runtime/build-nosync.sh','runtime/build-dxvk.sh','runtime/build_appimage.py','runtime/build_appimage.sh',
                   'runtime/appimage_boot.py','runtime/appimage/AppRun',
                   'assets/byonix.appdata.xml','patches/dxvk-byonix.patch','tests/offline.sh'))
     names.update('src/native/'+name for name in (
-        'desktop.c','panels.c','chromium.cpp','adapter.cpp','adapter.def','interfaces.py','build.sh'))
+        'desktop.c','panels.c','no_ntsync.c','chromium.cpp','adapter.cpp','adapter.def','interfaces.py','build.sh'))
     names.update('patches/wine/'+part+'.patch' for part in ('visible','dpi','monitor','ratio'))
     names.update('patches/map/'+part+'.patch' for part in ('render',*s.LIBS[1:]))
     names.update('runtime/map/'+part+'.sh' for part in s.LIBS)
     names.update('tests/'+file.name for file in (ROOT/'tests').glob('test_*.py'))
     if include_binaries:
-        names.update('runtime/payload/'+part for part in ('d3d9.dll','wine.tar.gz','SHA256SUMS'))
+        names.update('runtime/payload/'+part for part in ('d3d9.dll','libbyonix-nosync.so','wine.tar.gz','SHA256SUMS'))
         names.update('runtime/payload/map/'+part+'.so' for part in s.MAP_DRIVERS)
     for name in sorted(names):
         if not include_binaries and name.startswith('runtime/payload/'):continue

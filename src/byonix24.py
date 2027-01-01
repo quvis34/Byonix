@@ -5,9 +5,10 @@ from pathlib import Path
 import subprocess as sp
 import sys
 import engine as e
+import wineenv
 
 BUILT = 'b5e8964ae1b2a594f020147d6c7138084b624b955247203826b49ade9b623059'
-ORIGINAL = '265888c31ca78dffa290c39cb7e50bfb02762590e41927906e46fb32f01497fa'
+ORIGINAL = wineenv.D3D9_PAYLOAD_SHA256
 
 def paths(mode):
     if mode not in (1, 2):

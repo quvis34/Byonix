@@ -5,6 +5,7 @@ from pathlib import Path
 HERE=Path(__file__).resolve().parents[1]
 PAYLOAD=HERE/'runtime/payload'
 sys.path.insert(0,str(HERE/'src'))
+import browser_download
 import engine as e
 import wineenv
 
@@ -28,7 +29,7 @@ APP_FILES={
         'main.py','engine.py','i18n.py','theme.py','hub.py','native_session.py','session.py','monitor.py',
         'connection.py','bundle.py','network.py','launch.py','stations.py','local.py',
         'byonix24.py','byonix_log.py','idle.py','notice.py','artwork.py','wineenv.py','provision.py',
-        'service.py','shortcuts.py')},
+        'browser_download.py','service.py','shortcuts.py')},
     **{'src/online/'+name:'online/'+name for name in (
         'launch.py','client.py','relay.py','pager.py','inside.sh','direct.sh','pager.sh',
         'tunnel.json','nsswitch.conf','resolv.conf')},
@@ -48,9 +49,11 @@ APP_FILES={
     **{'runtime/payload/'+name:name for name in (
         'byonix-desktop.exe','byonix-panels.exe','native/ByonixChromium','native/ByonixView.dll',
         'vulkan/d3d9.dll')},
+    'runtime/payload/d3d9.dll':'runtime/d3d9.dll',
+    'runtime/payload/libbyonix-nosync.so':'runtime/libbyonix-nosync.so',
 }
 PAYLOAD_FILES=(
-    'wine.tar.gz','d3d9.dll','byonix-desktop.exe','byonix-panels.exe',
+    'wine.tar.gz','d3d9.dll','libbyonix-nosync.so','byonix-desktop.exe','byonix-panels.exe',
     'native/ByonixChromium','native/ByonixView.dll','vulkan/d3d9.dll',
     *('map/'+name+'.so' for name in MAP_DRIVERS))
 
@@ -104,11 +107,14 @@ def artifact(name,options,cache):
     if options.offline:raise RuntimeError(msg)
     say('Downloading '+name)
     cache.mkdir(parents=True,exist_ok=True)
-    curl=['curl','-q','--fail','--silent','--show-error','--location','--proto','=https','--proto-redir','=https',
-          '--max-filesize','120000000','--connect-timeout','12','--max-time','240',*wineenv.BROWSER_HEADERS,
+    curl=['curl','-q','--fail','--silent','--show-error','--location','--http1.1','--proto','=https','--proto-redir','=https',
+          '--max-filesize','120000000','--connect-timeout','12','--max-time','240',
+          '--speed-limit','256','--speed-time','15',*wineenv.BROWSER_HEADERS,
           *wineenv._download_args()]
     with tempfile.NamedTemporaryFile(dir=cache) as tmp:
-        if sp.run([*curl,'-o',tmp.name,url]).returncode:raise RuntimeError(msg)
+        if sp.run([*curl,'-o',tmp.name,url]).returncode:
+            try:browser_download.download(url,Path(tmp.name),timeout=300)
+            except Exception:raise RuntimeError(msg)
         verified(Path(tmp.name),sha)
         e.atomic(cache/name,Path(tmp.name).read_bytes())
     return cache/name
@@ -261,9 +267,11 @@ def unpack(b,v,work):
 
 def prefix(dest,profile,work,client):
     profile.mkdir(mode=0o700)
+    nosync=dest/'runtime/libbyonix-nosync.so'
+    extra={'LD_PRELOAD':str(nosync)} if nosync.is_file() else {}
     env=dict(os.environ,WINEPREFIX=str(profile),WINELOADER=str(dest/'render26/bin/wine'),
              WINESERVER=str(dest/'render26/bin/wineserver'),WINEDEBUG='-all',
-             WINEDLLOVERRIDES='winemenubuilder.exe=d;mscoree,mshtml=')
+             WINEDLLOVERRIDES='winemenubuilder.exe=d;mscoree,mshtml=',**extra)
     wine=env['WINELOADER']
     with (work/'wine.log').open('ab') as log:
         def run(*cmd):sp.run(cmd,env=env,cwd=work,timeout=80,check=True,stdout=log,stderr=log)

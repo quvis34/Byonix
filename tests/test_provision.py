@@ -16,6 +16,7 @@ import wineenv
 class Provision(unittest.TestCase):
     def test_browser_headers_in_curl_arguments(self):
         command = provision._curl_base()
+        self.assertIn('--http1.1', command)
         self.assertIn('--user-agent', command)
         self.assertIn('Accept: text/html', command[command.index('-H') + 1])
         self.assertIn('Accept-Language:', command[command.index('-H', command.index('-H') + 1) + 1])
@@ -45,6 +46,28 @@ class Provision(unittest.TestCase):
                     patch.object(e, 'PREFIX', Path(d) / 'prefix'):
                 missing = provision.missing(dict(e.DEFAULT, byond_version='516.1694'), 1)
         self.assertEqual(missing, ['BYOND', 'Wine Gecko', 'WebView2', 'Visual C++/DirectX'])
+
+    def test_directx_installs_payload_d3d9_and_requires_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            prefix = root / 'prefix-main'
+            windows = prefix / 'drive_c/windows/syswow64'
+            windows.mkdir(parents=True)
+            for name in ('mfc140u.dll', 'd3dx9_43.dll', 'd3dcompiler_43.dll'):
+                (windows / name).write_bytes(b'x')
+            with patch.object(e, 'BYOND', root / 'byond'), patch.object(e, 'PREFIX', prefix):
+                with patch.object(wineenv, 'd3d9_ready', return_value=False):
+                    self.assertFalse(provision._libs_ready(1))
+                    with patch.object(provision, '_byond_ready', return_value=True), \
+                            patch.object(wineenv, 'gecko_ready', return_value=True), \
+                            patch.object(wineenv, 'effective_browser', return_value='ie'):
+                        self.assertIn('Visual C++/DirectX', provision.missing(dict(e.DEFAULT), 1))
+                with patch.object(wineenv, 'd3d9_ready', return_value=True):
+                    self.assertTrue(provision._libs_ready(1))
+                with patch.object(provision, '_find', return_value=None), \
+                        patch.object(wineenv, 'install_payload_d3d9', return_value=True) as install:
+                    self.assertEqual(provision._directx(dict(e.DEFAULT), 1), ['d3d9.dll'])
+                    install.assert_called_once_with(1)
 
     def test_legacy_byond_update_is_reported_and_manual_target_uses_new_version(self):
         with tempfile.TemporaryDirectory() as d:

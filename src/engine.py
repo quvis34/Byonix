@@ -325,7 +325,8 @@ def running(mode,all_clients=False):
 
 def runtime_ok():
     try:
-        return (hashlib.sha256(SERVER.read_bytes()).hexdigest()=='63699aec0912dcd32f2c35bb4e1f1ea23a64c1c203194f6a199411c85e28c8a8'
+        return ((BASE/'runtime/libbyonix-nosync.so').is_file()
+            and hashlib.sha256(SERVER.read_bytes()).hexdigest()=='63699aec0912dcd32f2c35bb4e1f1ea23a64c1c203194f6a199411c85e28c8a8'
             and WINE.read_bytes()[:4]==b'\x7fELF' and (RUNTIME/'share/wine/wine.inf').is_file()
             and hashlib.sha256((RUNTIME/'lib/wine/x86_64-unix/ntdll.so').read_bytes()).hexdigest()=='ed1bd57e061ed8fe524dcf40d0ac2c3818a58626622f968fe890a2abab7e0a87'
             and hashlib.sha256((RUNTIME/'lib/wine/x86_64-unix/win32u.so').read_bytes()).hexdigest()==(
@@ -385,6 +386,8 @@ def fps_config(conf,special=False):
 
 def merged_dll_overrides(conf):
     base={'winemenubuilder.exe':'d'}
+    if is_byonix_wine(conf):
+        base.update(d3d9='n,b',d3dx9_43='n,b',d3dcompiler_43='n,b',mfc140u='n,b')
     if conf.get('renderer')=='WineD3D':base['d3d9']='b'
     try:base.update(wineenv.parse_dll(conf.get('wine_dll_overrides','')))
     except ValueError:pass
@@ -421,6 +424,9 @@ def env_for(mode,conf):
         WINEDLLOVERRIDES=merged_dll_overrides(conf),
         WEBVIEW2_USER_DATA_FOLDER=r'C:\BYOND-WebView2',
         WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=flags)
+    nosync=BASE/'runtime/libbyonix-nosync.so'
+    if nosync.is_file():
+        e['LD_PRELOAD']=str(nosync)
     # DXVK 3.x no longer reads DXVK_FRAME_RATE. Scope the pacing rules
     # to Direct3D 9 so WebView2's DXGI pipeline keeps its own timing.
     e.pop('DXVK_FRAME_RATE',None)

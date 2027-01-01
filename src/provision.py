@@ -9,6 +9,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+import browser_download
 import engine as e
 import i18n
 import wineenv
@@ -90,8 +91,9 @@ def _digest(path):
 
 
 def _curl_base():
-    return ['curl', '-q', '--fail', '--silent', '--show-error', '--location',
+    return ['curl', '-q', '--fail', '--silent', '--show-error', '--location', '--http1.1',
             '--proto', '=https', '--proto-redir', '=https', '--connect-timeout', '20',
+            '--speed-limit', '256', '--speed-time', '15',
             *wineenv.BROWSER_HEADERS, *wineenv._download_args()]
 
 
@@ -186,7 +188,7 @@ def _download_parallel(url, part, size):
                 target = work / f'{i:05d}'
                 if target.is_file() and target.stat().st_size == end - start + 1:
                     continue
-                jobs.append(pool.submit(_download_range, url, start, end, target, size))
+                jobs.append(pool.submit(_download_range, url, start, end, target, size, attempts=2))
             done = 0
             for job in as_completed(jobs):
                 job.result()
@@ -244,12 +246,12 @@ def _range_response(path, start, end, total=None):
     return match.group(3) != '*' and int(match.group(3)) == total
 
 
-def _download_single(url, part, size, ranges):
+def _download_single(url, part, size, ranges, attempts=8):
     base = [*_curl_base(), '--max-time', '300', '--max-filesize', str(MAX_DOWNLOAD)]
     attempt = Path(str(part) + '.attempt')
     headers = Path(str(part) + '.headers')
     try:
-        for _ in range(8):
+        for _ in range(attempts):
             have = part.stat().st_size if part.is_file() else 0
             if size and have >= size:
                 if have == size:
@@ -313,15 +315,23 @@ def _download(name, url, sha=None):
             _download_parallel(url, part, size)
         else:
             size = size if 0 < size <= MAX_DOWNLOAD else 0
-            _download_single(url, part, size, ranges)
+            _download_single(url, part, size, ranges, attempts=2)
             if size and part.stat().st_size != size:
                 raise RuntimeError('Размер загруженного файла не совпал.')
         if sha and _digest(part) != sha:
             raise RuntimeError(f'Контрольная сумма {name} не совпала.')
         os.replace(part, target)
-    except Exception:
+    except Exception as first:
         part.unlink(missing_ok=True)
-        raise RuntimeError(f'Не удалось скачать {name}. Проверь сеть или прокси.')
+        try:
+            browser_download.download(url, part, timeout=300,
+                                      size=size if 0 < size <= MAX_DOWNLOAD else None)
+            if sha and _digest(part) != sha:
+                raise RuntimeError(f'Контрольная сумма {name} не совпала.')
+            os.replace(part, target)
+        except Exception:
+            part.unlink(missing_ok=True)
+            raise RuntimeError(f'Не удалось скачать {name}. Проверь сеть или прокси.') from first
     return target
 
 
@@ -352,7 +362,7 @@ def _byond_ready(conf, mode):
 
 def _libs_ready(mode):
     windows = _profile(mode) / 'drive_c/windows/syswow64'
-    return all((windows / name).is_file()
+    return wineenv.d3d9_ready(mode) and all((windows / name).is_file()
                for name in ('mfc140u.dll', 'd3dx9_43.dll', 'd3dcompiler_43.dll'))
 
 
@@ -530,11 +540,14 @@ def install_vc_file(conf, mode, path):
 
 def _directx(conf, mode):
     windows = _profile(mode) / 'drive_c/windows/syswow64'
+    copied = []
+    if wineenv.install_payload_d3d9(mode):
+        copied.append('d3d9.dll')
     need = [name for name in ('d3dx9_43.dll', 'd3dcompiler_43.dll')
             if not (windows / name).is_file()]
     if not need:
-        return []
-    copied = wineenv._support_libs(_profile(mode), mode)
+        return copied
+    copied += wineenv._support_libs(_profile(mode), mode)
     need = [name for name in need if not (windows / name).is_file()]
     if not need:
         return copied

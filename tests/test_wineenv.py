@@ -69,6 +69,17 @@ class WineEnvironment(unittest.TestCase):
         with self.assertRaises(ValueError):
             wineenv.normalize_hud('fps;frametimes')
 
+    def test_bundled_wine_uses_nosync_shim(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            shim = base / 'runtime/libbyonix-nosync.so'
+            shim.parent.mkdir(parents=True)
+            shim.write_bytes(b'elf')
+            with patch.object(e, 'BASE', base), patch.object(e, 'runtime_ok', return_value=True), \
+                    patch.object(e, 'running', return_value=0):
+                env = e.env_for(1, dict(e.DEFAULT))
+            self.assertEqual(env['LD_PRELOAD'], str(shim))
+
     def test_external_environment(self):
         with tempfile.TemporaryDirectory() as d, patch.object(e, 'DATA', Path(d)), \
                 patch.object(e, 'BYOND', Path(d) / 'byond'):
@@ -231,6 +242,7 @@ class WineEnvironment(unittest.TestCase):
             self.assertEqual(target, byond / 'versions/516.1694')
             extract.assert_called_once_with(data / 'downloads/516.1694_byond.exe', '516.1694')
             cmd = calls[0]
+            self.assertIn('--http1.1', cmd)
             self.assertEqual(cmd[cmd.index('--user-agent') + 1], wineenv.BROWSER_HEADERS[1])
             self.assertIn('Accept: text/html', cmd[cmd.index('-H') + 1])
             self.assertEqual(cmd[cmd.index('-o') - 1], fake['url'])
@@ -331,12 +343,44 @@ class WineEnvironment(unittest.TestCase):
                     patch.object(e, 'PREFIX', None), \
                     patch.object(wineenv, 'ensure_gecko', return_value=[]), \
                     patch.object(wineenv, '_support_libs', return_value=[]), \
+                    patch.object(wineenv, 'install_payload_d3d9', return_value=False), \
                     patch.object(wineenv, 'has_account', return_value=False):
                 result = wineenv.ensure_components(dict(e.DEFAULT), 1)
             self.assertTrue(result['webview'])
             copied = target / 'drive_c/Program Files/Microsoft/EdgeWebView/Application/123/msedgewebview2.exe'
             self.assertTrue(copied.is_file())
             self.assertFalse(wineenv._copy_webview(source, target))
+
+    def test_installs_payload_d3d9_into_prefix(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            base = root / 'app'
+            data = root / 'data'
+            byond = data / 'byond'
+            source = base / 'runtime/d3d9.dll'
+            source.parent.mkdir(parents=True)
+            payload = b'dxvk-d3d9'
+            source.write_bytes(payload)
+            digest = hashlib.sha256(payload).hexdigest()
+            profile = byond / 'prefix-main'
+            target = profile / 'drive_c/windows/syswow64/d3d9.dll'
+            with patch.object(e, 'BASE', base), patch.object(e, 'DATA', data), \
+                    patch.object(e, 'BYOND', byond), patch.object(e, 'PREFIX', None), \
+                    patch.object(wineenv, 'D3D9_PAYLOAD_SHA256', digest), \
+                    patch.object(wineenv, 'ensure_gecko', return_value=[]), \
+                    patch.object(wineenv, '_support_libs', return_value=[]), \
+                    patch.object(wineenv, 'has_account', return_value=False), \
+                    patch.object(e, 'webview', return_value=True):
+                self.assertFalse(wineenv.d3d9_ready(profile=profile))
+                result = wineenv.ensure_components(dict(e.DEFAULT), 1)
+                self.assertTrue(target.is_file())
+                self.assertEqual(target.read_bytes(), payload)
+                self.assertTrue(wineenv.d3d9_ready(profile=profile))
+                self.assertIn('d3d9.dll', result['libraries'])
+                target.write_bytes(b'builtin')
+                self.assertFalse(wineenv.d3d9_ready(profile=profile))
+                self.assertTrue(wineenv.install_payload_d3d9(profile=profile))
+                self.assertEqual(target.read_bytes(), payload)
 
 
     def test_cleans_legacy_font_additions_only_by_hash(self):
