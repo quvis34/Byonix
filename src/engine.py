@@ -4,7 +4,7 @@ from pathlib import Path
 from ipaddress import ip_address
 import wineenv, i18n
 
-VERSION='0.3.2-beta'
+VERSION='0.3.3-beta'
 CHROMIUM_LABEL=f'Chromium · Byonix {VERSION}'
 BASE=Path(__file__).resolve().parent
 def data_dir():

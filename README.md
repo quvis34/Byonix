@@ -1,5 +1,5 @@
 <p align="left">
-  <a href="https://github.com/quvis34/byonix/releases"><img src="https://img.shields.io/badge/version-0.3.2--beta-6E7781.svg?style=for-the-badge" alt="0.3.2-beta"></a>
+  <a href="https://github.com/quvis34/byonix/releases"><img src="https://img.shields.io/badge/version-0.3.3--beta-6E7781.svg?style=for-the-badge" alt="0.3.3-beta"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-007EC6.svg?style=for-the-badge&logo=opensourceinitiative&logoColor=white" alt="License"></a>
   <a href="#requirements"><img src="https://img.shields.io/badge/Linux-x86__64-FE7D37.svg?style=for-the-badge&logo=linux&logoColor=black" alt="Linux x86_64"></a>
   <a href="#requirements"><img src="https://img.shields.io/badge/glibc-2.38%2B-97CA00.svg?style=for-the-badge&logo=gnu&logoColor=white" alt="glibc 2.38+"></a>

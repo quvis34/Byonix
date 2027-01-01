@@ -1,4 +1,4 @@
-// Byonix 0.3.2-beta. Only Dream Seeker uses Linux panels. Keep the BYOND pager on
+// Byonix 0.3.3-beta. Only Dream Seeker uses Linux panels. Keep the BYOND pager on
 // Microsoft's WebView2, including login. C:\byonix is a session-only mount.
 #include <windows.h>
 #include <cstdio>

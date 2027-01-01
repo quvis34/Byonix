@@ -1,4 +1,4 @@
-// Byonix 0.3.2-beta Linux TGUI renderer. The launcher checks the network namespace.
+// Byonix 0.3.3-beta Linux TGUI renderer. The launcher checks the network namespace.
 // Never open a browser debugging port or read a user's browser profile.
 #include <QtWidgets/QApplication>
 #include <QtCore/QDir>
@@ -803,7 +803,7 @@ int main(int argc,char **argv){
                 v->setAttribute(Qt::WA_ShowWithoutActivating);
                 v->setAttribute(Qt::WA_NativeWindow);
                 v->winId();
-                v->setWindowTitle("Byonix 0.3.2-beta · Linux Chromium");
+                v->setWindowTitle("Byonix 0.3.3-beta · Linux Chromium");
                 v->setContextMenuPolicy(Qt::NoContextMenu);
                 views[id]=v;
             }
